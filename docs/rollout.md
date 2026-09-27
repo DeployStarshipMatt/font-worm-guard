@@ -1,0 +1,28 @@
+# Safe rollout
+
+1. Review this tool from a trusted source. Run its synthetic unit tests in the
+   tool directory, separately from suspect application repositories.
+2. Inventory the source repositories for each website, including shared
+   frontend/backend code and deployment/build configuration. A browser-only
+   check cannot detect a build-time payload.
+3. Read repository instructions and preserve existing changes. Fetch only the
+   intended remotes; inspect Git objects without checking out suspect branches.
+4. Scan current and fetched branch tips, then proposed history ranges. Keep
+   detailed evidence private and report finding categories without naming people.
+5. Review findings. Preserve suspicious samples without executing them. Do not
+   silently add exceptions or label an account owner as the attacker.
+6. Install the hook in reviewed clones, preserving any existing hooks. Verify it
+   with an inert fixture against a temporary local remote, never a production
+   branch. Run hooks/tests only from the reviewed tool directory.
+7. Add trusted CI inspection and required merge rules where supported. Ensure
+   deploy jobs consume approved branches. Do not automatically expand workflow
+   permissions, change repository visibility, or disable protections.
+8. Record scope: commit snapshots inspected, unreadable/skipped content, findings,
+   test results, local installations, and whether server-side rules are active.
+   Keep identifiers in private evidence, not a public report.
+
+Use the workflow example only after reviewing it. Its scanner is read from the
+trusted base branch, while proposed files remain inert Git objects. The workflow
+must exist on the default/base branch before it can protect future PRs. Review
+workflow and scanner updates carefully; protect these files with required owner
+review. CI bootstrap and branch-rule configuration are separate steps.

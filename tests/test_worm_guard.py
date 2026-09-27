@@ -1,0 +1,161 @@
+import pathlib
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+
+SECURITY = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(SECURITY))
+import worm_guard as guard
+import install_worm_guard as installer
+
+def woff2():
+    # Inert minimal header for container tests, not an executable payload.
+    data = bytearray(50)
+    data[:4] = b'wOF2'
+    struct.pack_into('>I', data, 8, len(data))
+    struct.pack_into('>H', data, 12, 1)
+    return bytes(data)
+
+class Rules(unittest.TestCase):
+    def test_fake_font(self):
+        self.assertTrue(guard.inspect('public/fonts/example.woff2', b'not a font'))
+
+    def test_uppercase_font(self):
+        self.assertTrue(guard.inspect('assets/EXAMPLE.WOFF2', b'not a font'))
+
+    def test_valid_container(self):
+        self.assertEqual(guard.inspect('a.woff2', woff2()), [])
+
+    def test_appended_code(self):
+        self.assertTrue(guard.inspect('a.woff2', woff2() + b'inert append'))
+
+    def test_invalid_ttf(self):
+        self.assertTrue(guard.inspect('a.ttf', b'\0\1\0\0'))
+
+    def test_generation_independent_global(self):
+        data = b'global' + b"['!']='future-generation'"
+        self.assertTrue(guard.inspect('a.js', data))
+
+    def test_auto_task(self):
+        self.assertTrue(guard.inspect('.vscode/tasks.json', b'{"runOn":"folderOpen"}'))
+
+    def test_settings_enable(self):
+        self.assertTrue(guard.inspect('.vscode/settings.json', b'{"task.allowAutomaticTasks":true}'))
+        self.assertEqual(guard.inspect('.vscode/settings.json', b'{"task.allowAutomaticTasks":"off"}'), [])
+
+    def test_multiline_font_execution(self):
+        data = b'{"scripts":{"preinstall":"node ' + b'public/example.woff2"}}'
+        self.assertTrue(guard.inspect('package.json', data))
+        self.assertTrue(guard.inspect('.vscode/tasks.json', b'{"command":"node",\n"args":["a.woff2"]}'))
+
+    def test_obfuscated_config(self):
+        self.assertTrue(guard.inspect('tailwind.config.js', b'x' * 1001))
+        self.assertTrue(guard.inspect('postcss.config.cjs', b'module.exports = {};'+ b' ' * 201 + b'payload'))
+        self.assertTrue(guard.inspect('vite.config.ts', b'eval' + b'("inert")'))
+
+    def test_invisible_unicode(self):
+        self.assertTrue(guard.inspect('a.js', chr(0xE0100).encode() * 16))
+
+    def test_ordinary_config(self):
+        self.assertEqual(guard.inspect('tailwind.config.js', b'module.exports = {content: ["src/**/*.js"]};'), [])
+
+class GitIntegration(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = pathlib.Path(self.tmp.name)
+        self.repo = self.root / 'repo'
+        self.repo.mkdir()
+        self.run_git('init', '-q')
+        self.run_git('config', 'user.name', 'Guard Test')
+        self.run_git('config', 'user.email', 'guard@example.invalid')
+        self.run_git('config', 'commit.gpgsign', 'false')
+        self.write('readme.txt', b'clean')
+        self.initial = self.commit()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_git(self, *args, check=True):
+        result = subprocess.run(['git','-c','init.templateDir=','-C',str(self.repo),*args], capture_output=True)
+        if check and result.returncode:
+            self.fail(result.stderr.decode(errors='replace'))
+        return result
+
+    def write(self, path, data):
+        target = self.repo/path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+
+    def commit(self):
+        self.run_git('add','.')
+        self.run_git('commit','-qm','fixture')
+        return self.run_git('rev-parse','HEAD').stdout.decode().strip()
+
+    def scan(self, *args, stdin=None):
+        return subprocess.run([sys.executable,str(SECURITY/'worm_guard.py'),'--repo',str(self.repo),*args],input=stdin,capture_output=True)
+
+    def test_clean_snapshot(self):
+        self.assertEqual(self.scan().returncode, 0)
+
+    def test_committed_bytes_not_worktree(self):
+        self.write('a.woff2', b'inert fake font'); self.commit()
+        self.write('a.woff2', woff2())
+        self.assertEqual(self.scan().returncode, 1)
+
+    def test_added_then_removed_is_blocked(self):
+        self.write('a.woff2', b'inert fake font'); self.commit()
+        self.run_git('rm','a.woff2'); tip=self.commit()
+        self.assertEqual(self.scan().returncode, 0)
+        data=f'refs/heads/test {tip} refs/heads/test {self.initial}\n'.encode()
+        self.assertEqual(self.scan('--pre-push',stdin=data).returncode, 1)
+
+    def test_delete_only(self):
+        data=f'(delete) {"0"*40} refs/heads/test {self.initial}\n'.encode()
+        self.assertEqual(self.scan('--pre-push',stdin=data).returncode, 0)
+
+    def test_other_remote_cannot_hide_intermediate_payload(self):
+        self.write('a.woff2', b'inert fake font'); bad=self.commit()
+        self.run_git('update-ref','refs/remotes/unrelated/main',bad)
+        self.run_git('rm','a.woff2'); tip=self.commit()
+        data=f'refs/heads/test {tip} refs/heads/test {"0"*40}\n'.encode()
+        self.assertEqual(self.scan('--pre-push',stdin=data).returncode, 1)
+
+    def test_all_refs_finds_unchecked_branch(self):
+        self.write('a.woff2', b'inert fake font'); bad=self.commit()
+        self.run_git('update-ref','refs/remotes/origin/proposed',bad)
+        self.run_git('rm','a.woff2'); self.commit()
+        self.assertEqual(self.scan().returncode,0)
+        self.assertEqual(self.scan('--all-refs').returncode,1)
+
+    def test_malformed_fails_closed(self):
+        self.assertEqual(self.scan('--pre-push',stdin=b'bad input').returncode, 2)
+        self.assertEqual(self.scan('--ref','missing-ref').returncode, 2)
+
+    def test_new_branch_unknown_remote_and_multiple_refs(self):
+        self.write('a.woff2', b'inert fake font'); tip=self.commit()
+        for remote in ['0'*40,'f'*40]:
+            data=f'refs/heads/clean {self.initial} refs/heads/clean {"0"*40}\nrefs/heads/test {tip} refs/heads/test {remote}\n'.encode()
+            self.assertEqual(self.scan('--pre-push',stdin=data).returncode, 1)
+
+    def test_install_and_real_push(self):
+        hook=self.repo/'.git/hooks/pre-push'
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text('#!/bin/sh\ncat > legacy-stdin.txt\n',encoding='utf-8')
+        hook.chmod(0o755)
+        installer.install(self.repo)
+        first=hook.read_bytes(); installer.install(self.repo)
+        self.assertEqual(first,hook.read_bytes())
+        bare=self.root/'remote.git'
+        subprocess.run(['git','-c','init.templateDir=','init','--bare','-q',str(bare)],check=True)
+        self.run_git('remote','add','origin',str(bare))
+        self.run_git('push','origin','HEAD:refs/heads/clean')
+        self.assertIn(self.initial,(self.repo/'legacy-stdin.txt').read_text())
+        self.write('fake.woff2',b'inert fake font'); self.commit()
+        result=self.run_git('push','origin','HEAD:refs/heads/blocked',check=False)
+        self.assertNotEqual(result.returncode,0)
+        refs=subprocess.check_output(['git','--git-dir',str(bare),'for-each-ref','--format=%(refname)'])
+        self.assertNotIn(b'blocked',refs)
+
+if __name__ == '__main__': unittest.main()
