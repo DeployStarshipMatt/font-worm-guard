@@ -22,7 +22,7 @@ If an installed pre-push guard needs to be reverted in a target repository:
 
 1. Locate the effective hooks directory (`git rev-parse --git-path hooks` or the configured `core.hooksPath`).
 2. Review any edits made after installation before restoring.
-3. Restore `pre-push.before-worm-guard` over `pre-push` (or remove `pre-push` if no prior hook existed), and remove the copied `worm_guard.py` inside the Git common directory.
+3. Restore `pre-push.before-worm-guard` over `pre-push` (or remove `pre-push` if no prior hook existed), and remove the copied `font-worm-guard.py` inside the Git common directory (`git rev-parse --git-common-dir`).
 4. To upgrade to a known-good scanner version, re-run `python install_worm_guard.py /path/to/target` from the verified checkout.
 
 ## 3. Post-Rollback Verification
