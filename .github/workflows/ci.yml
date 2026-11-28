@@ -1,0 +1,35 @@
+name: Manual CI & Security Check
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Compile check
+        run: python -B -m py_compile worm_guard.py install_worm_guard.py tests/test_worm_guard.py
+      - name: Unit & Git integration tests
+        run: python -B -m unittest discover -s tests -v
+      - name: Self-scan HEAD
+        run: python -B worm_guard.py --repo . --ref HEAD
+      - name: Secret scan
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Notify on failure
+        if: failure() && env.CI_ALERT_WEBHOOK_URL != ''
+        env:
+          CI_ALERT_WEBHOOK_URL: ${{ secrets.CI_ALERT_WEBHOOK_URL }}
+          SHA: ${{ github.sha }}
+        run: curl -fsS -X POST -H "Content-Type: application/json" -d "{\"text\":\"CI failed on $SHA\"}" "$CI_ALERT_WEBHOOK_URL"
