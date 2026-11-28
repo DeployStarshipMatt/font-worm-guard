@@ -11,8 +11,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
@@ -28,8 +29,13 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - name: Notify on failure
-        if: failure() && env.CI_ALERT_WEBHOOK_URL != ''
+        if: failure()
         env:
           CI_ALERT_WEBHOOK_URL: ${{ secrets.CI_ALERT_WEBHOOK_URL }}
           SHA: ${{ github.sha }}
-        run: curl -fsS -X POST -H "Content-Type: application/json" -d "{\"text\":\"CI failed on $SHA\"}" "$CI_ALERT_WEBHOOK_URL"
+        run: |
+          if [ -z "$CI_ALERT_WEBHOOK_URL" ]; then
+            echo "::warning::CI_ALERT_WEBHOOK_URL unset; font-worm-guard manual CI failed on $SHA"
+            exit 0
+          fi
+          curl -fsS -X POST -H "Content-Type: application/json" -d "{\"text\":\"font-worm-guard CI failed on $SHA\"}" "$CI_ALERT_WEBHOOK_URL"
