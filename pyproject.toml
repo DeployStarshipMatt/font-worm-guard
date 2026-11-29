@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "font-worm-guard"
+version = "0.1.0"
+description = "Static, stdlib-only Git upload guard that inspects committed Git objects fail-closed without executing scanned files."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+font-worm-guard = "worm_guard:main"
+install-worm-guard = "install_worm_guard:main"
+
+[tool.setuptools]
+py-modules = ["worm_guard", "install_worm_guard"]
