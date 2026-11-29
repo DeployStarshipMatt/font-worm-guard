@@ -21,15 +21,23 @@ def legacy_hook_body(previous, backup):
     if not previous.strip():
         return ':'
     first = previous.splitlines()[0]
-    parts = first[2:].split(None, 1) if first.startswith('#!') else []
-    if not parts:
+    line = first[2:].strip() if first.startswith('#!') else ''
+    tokens = line.split()
+    if not tokens:
         return previous
-    name = pathlib.PurePosixPath(parts[0]).name
-    if name == 'env' and len(parts) > 1 and not parts[1].startswith('-'):
-        name = parts[1].split()[0]
+    interpreter = tokens[0]
+    rest = line[len(interpreter):].strip()
+    name = pathlib.PurePosixPath(interpreter).name
+    if name == 'env' and rest.startswith('-'):
+        # env options such as -S parse their own string, so keep it as one argument.
+        args = [rest]
+    else:
+        args = tokens[1:]
+        if name == 'env' and args:
+            name = pathlib.PurePosixPath(args[0]).name
     if name in POSIX_SHELLS:
         return previous
-    command = ' '.join(shlex.quote(part) for part in parts)
+    command = ' '.join(shlex.quote(part) for part in [interpreter, *args])
     return f'{command} {shlex.quote(backup.as_posix())} "$@"'
 
 def install(repo):

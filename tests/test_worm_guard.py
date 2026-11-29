@@ -209,6 +209,26 @@ class GitIntegration(unittest.TestCase):
         self.assertEqual(body('#!/usr/bin/env bash\r\n[[ 1 ]]\r\n',backup),'/usr/bin/env bash '+quoted)
         self.assertEqual(body('#!/usr/bin/env -S node --no-warnings\n',backup),
                          "/usr/bin/env '-S node --no-warnings' "+quoted)
+        # Trailing whitespace must not leak into the interpreter arguments.
+        self.assertEqual(body('#!/usr/bin/env bash   \n',backup),'/usr/bin/env bash '+quoted)
+        self.assertEqual(body('#!/bin/bash -e   \n',backup),'/bin/bash -e '+quoted)
+        self.assertEqual(body('#!/usr/bin/env -S node --no-warnings  \n',backup),
+                         "/usr/bin/env '-S node --no-warnings' "+quoted)
+        self.assertEqual(body('#!/usr/bin/env sh   \nexit 0\n',backup),'#!/usr/bin/env sh   \nexit 0\n')
+        # Ordinary interpreter flags are passed as separate arguments.
+        self.assertEqual(body('#!/bin/bash -e -u\n',backup),'/bin/bash -e -u '+quoted)
+        self.assertEqual(body('#! /usr/bin/env bash -e\n',backup),'/usr/bin/env bash -e '+quoted)
+
+    def test_multi_flag_legacy_hook_with_trailing_space_runs(self):
+        # Separate flags plus trailing spaces must reach the interpreter as clean arguments.
+        python=pathlib.Path(sys.executable).as_posix()
+        self.install_legacy_and_add_remote(
+            f'#!{python} -B -u   \nimport sys\n'
+            'open("legacy-stdin.txt","w").write(sys.stdin.read())\n'
+            'open("legacy-args.txt","w").write(sys.argv[1])\n')
+        self.run_git('push','origin','HEAD:refs/heads/clean')
+        self.assertIn(self.initial,(self.repo/'legacy-stdin.txt').read_text())
+        self.assertEqual((self.repo/'legacy-args.txt').read_text(),'origin')
 
     def run_installer(self, *args):
         return subprocess.run(
