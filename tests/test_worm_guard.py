@@ -242,4 +242,36 @@ class GitIntegration(unittest.TestCase):
                     self.assertIn(expected_msg, err.getvalue())
                     self.assertNotIn('Traceback', err.getvalue())
 
+    def test_pyproject_metadata_and_console_entrypoints(self):
+        import importlib
+        import tomllib
+
+        repo_root = pathlib.Path(__file__).resolve().parent.parent
+        pyproject_path = repo_root / 'pyproject.toml'
+        self.assertTrue(pyproject_path.is_file(), 'pyproject.toml must exist at repository root')
+
+        data = tomllib.loads(pyproject_path.read_text(encoding='utf-8'))
+        project = data['project']
+        self.assertEqual(project['name'], 'font-worm-guard')
+        self.assertEqual(project['dependencies'], [])
+        self.assertEqual(project['requires-python'], '>=3.11')
+        self.assertEqual(project['license'], {'file': 'LICENSE'})
+        self.assertTrue((repo_root / 'LICENSE').is_file())
+
+        py_modules = data['tool']['setuptools']['py-modules']
+        self.assertEqual(sorted(py_modules), ['install_worm_guard', 'worm_guard'])
+
+        scripts = project['scripts']
+        self.assertEqual(
+            scripts,
+            {
+                'font-worm-guard': 'worm_guard:main',
+                'install-worm-guard': 'install_worm_guard:main',
+            },
+        )
+        for target in scripts.values():
+            mod_name, func_name = target.split(':', 1)
+            module = importlib.import_module(mod_name)
+            self.assertTrue(callable(getattr(module, func_name, None)))
+
 if __name__ == '__main__': unittest.main()
