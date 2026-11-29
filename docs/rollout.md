@@ -34,8 +34,10 @@
    deploy jobs consume approved branches. Do not automatically expand workflow
    permissions, change repository visibility, or disable protections. This
    repository's own checks run in `.github/workflows/tests.yml` (push/PR, three
-   OSes) and the manual `.github/workflows/ci.yml` (compile, tests, self-scan,
-   secret scan, optional failure alert; see `docs/MONITORING.md`).
+   OSes, `fail-fast: false`; compile, tests, self-scan) and the manual
+   `.github/workflows/ci.yml` (the same three steps plus secret scan and optional
+   failure alert; see `docs/MONITORING.md`). Both pin the same checkout SHA, and
+   `tests/test_worm_guard.py` (`WorkflowParity`) fails if they drift apart.
 8. Record scope: commit snapshots inspected, unreadable/skipped content, findings,
    test results, local installations, and whether server-side rules are active.
    Keep identifiers in private evidence, not a public report.

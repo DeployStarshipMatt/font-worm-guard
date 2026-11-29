@@ -2,18 +2,28 @@ name: Tests
 on: [push, pull_request, workflow_dispatch]
 permissions:
   contents: read
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   tests:
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - run: python -m unittest discover -s tests -v
+      - name: Compile check
+        run: python -B -m py_compile worm_guard.py install_worm_guard.py tests/test_worm_guard.py
+      - name: Unit & Git integration tests
+        run: python -B -m unittest discover -s tests -v
+      - name: Self-scan HEAD
+        run: python -B worm_guard.py --repo . --ref HEAD

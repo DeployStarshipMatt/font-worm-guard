@@ -274,4 +274,51 @@ class GitIntegration(unittest.TestCase):
             module = importlib.import_module(mod_name)
             self.assertTrue(callable(getattr(module, func_name, None)))
 
+class WorkflowParity(unittest.TestCase):
+    """Keep the push/PR 3-OS matrix and the manual security CI in lockstep."""
+
+    ROOT = pathlib.Path(__file__).resolve().parents[1]
+    VERIFY_COMMANDS = (
+        'python -B -m py_compile worm_guard.py install_worm_guard.py tests/test_worm_guard.py',
+        'python -B -m unittest discover -s tests -v',
+        'python -B worm_guard.py --repo . --ref HEAD',
+    )
+
+    def read_workflow(self, name):
+        return (self.ROOT / '.github' / 'workflows' / name).read_text(encoding='utf-8')
+
+    def checkout_refs(self, text):
+        return sorted({line.split('uses:', 1)[1].split('#', 1)[0].strip()
+                       for line in text.splitlines() if 'uses: actions/checkout@' in line})
+
+    def test_matrix_covers_three_oses_without_fail_fast(self):
+        text = self.read_workflow('tests.yml')
+        self.assertIn('os: [ubuntu-latest, windows-latest, macos-latest]', text)
+        self.assertIn('fail-fast: false', text)
+        self.assertIn('cancel-in-progress: true', text)
+        self.assertIn('permissions:\n  contents: read', text)
+
+    def test_matrix_and_manual_ci_run_identical_verify_commands(self):
+        tests_yml = self.read_workflow('tests.yml')
+        ci_yml = self.read_workflow('ci.yml')
+        for command in self.VERIFY_COMMANDS:
+            self.assertIn('run: ' + command, tests_yml, command)
+            self.assertIn('run: ' + command, ci_yml, command)
+        self.assertIn('gitleaks/gitleaks-action@', ci_yml)
+        self.assertNotIn('gitleaks', tests_yml)
+        self.assertIn('workflow_dispatch:', ci_yml)
+
+    def test_checkout_pinned_to_same_full_sha_without_credentials(self):
+        refs = set()
+        for name in ('tests.yml', 'ci.yml'):
+            text = self.read_workflow(name)
+            found = self.checkout_refs(text)
+            self.assertEqual(len(found), 1, name)
+            sha = found[0].split('@', 1)[1]
+            self.assertRegex(sha, r'^[0-9a-f]{40}$', name)
+            self.assertIn('persist-credentials: false', text)
+            self.assertIn('fetch-depth: 0', text)
+            refs.update(found)
+        self.assertEqual(len(refs), 1, refs)
+
 if __name__ == '__main__': unittest.main()
