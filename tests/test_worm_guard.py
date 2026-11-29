@@ -172,7 +172,15 @@ class GitIntegration(unittest.TestCase):
         self.assertIn('refused', missing.stderr.lower())
         self.assertNotIn('Traceback', missing.stderr)
 
-        # 2. Non-git directory
+        # 2. Existing regular file instead of directory
+        plain_file = self.root / 'not-a-dir.txt'
+        plain_file.write_text('x', encoding='utf-8')
+        not_dir = self.run_installer(str(plain_file))
+        self.assertEqual(not_dir.returncode, 2)
+        self.assertIn('not a directory', not_dir.stderr)
+        self.assertNotIn('Traceback', not_dir.stderr)
+
+        # 3. Non-git directory
         non_git = self.root / 'plain-dir'
         non_git.mkdir()
         not_repo = self.run_installer(str(non_git))
@@ -180,9 +188,18 @@ class GitIntegration(unittest.TestCase):
         self.assertIn('not a valid Git repository', not_repo.stderr)
         self.assertNotIn('Traceback', not_repo.stderr)
 
-        # 3. Pre-existing backup without guard marker
+        # 4. Pre-existing hook path is a directory
         hooks_dir = self.repo / '.git/hooks'
         hooks_dir.mkdir(exist_ok=True)
+        hook_path = hooks_dir / 'pre-push'
+        hook_path.mkdir()
+        hook_is_dir = self.run_installer(str(self.repo))
+        self.assertEqual(hook_is_dir.returncode, 2)
+        self.assertIn('Refusing to replace a pre-push directory', hook_is_dir.stderr)
+        self.assertNotIn('Traceback', hook_is_dir.stderr)
+        hook_path.rmdir()
+
+        # 5. Pre-existing backup without guard marker
         backup = hooks_dir / 'pre-push.before-worm-guard'
         backup.write_text('#!/bin/sh\necho prior\n', encoding='utf-8')
         backup_exists = self.run_installer(str(self.repo))
@@ -191,7 +208,7 @@ class GitIntegration(unittest.TestCase):
         self.assertNotIn('Traceback', backup_exists.stderr)
         backup.unlink()
 
-        # 4. Existing marked hook with missing backup
+        # 6. Existing marked hook with missing backup
         ok = self.run_installer(str(self.repo))
         self.assertEqual(ok.returncode, 0)
         backup.unlink()
@@ -200,12 +217,29 @@ class GitIntegration(unittest.TestCase):
         self.assertIn('Existing installation has no backup', missing_backup.stderr)
         self.assertNotIn('Traceback', missing_backup.stderr)
 
-    def test_installer_symlink_hook_refusal_exit_2(self):
+    def test_installer_symlink_refusals_exit_2(self):
+        import contextlib
+        import io
         from unittest import mock
-        with mock.patch.object(pathlib.Path, 'is_symlink', return_value=True):
-            with self.assertRaises(ValueError):
-                installer.install(self.repo)
-            code = installer.main([str(self.repo)])
-            self.assertEqual(code, 2)
+
+        cases = [
+            ('pre-push', 'Refusing to replace a symlinked pre-push hook'),
+            ('pre-push.before-worm-guard', 'Refusing to use a symlinked pre-push backup'),
+            ('font-worm-guard.py', 'Refusing to overwrite a symlinked scanner copy'),
+        ]
+        for target_name, expected_msg in cases:
+            with self.subTest(target=target_name):
+                def fake_is_symlink(path_obj, name=target_name):
+                    return path_obj.name == name
+
+                with mock.patch.object(pathlib.Path, 'is_symlink', autospec=True, side_effect=fake_is_symlink):
+                    with self.assertRaisesRegex(ValueError, expected_msg):
+                        installer.install(self.repo)
+                    err = io.StringIO()
+                    with contextlib.redirect_stderr(err):
+                        code = installer.main([str(self.repo)])
+                    self.assertEqual(code, 2)
+                    self.assertIn(expected_msg, err.getvalue())
+                    self.assertNotIn('Traceback', err.getvalue())
 
 if __name__ == '__main__': unittest.main()

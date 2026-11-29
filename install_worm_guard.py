@@ -11,8 +11,10 @@ MARK = '# FONT_WORM_GUARD_V1'
 
 def install(repo):
     repo = pathlib.Path(repo).resolve()
-    if not repo.is_dir():
+    if not repo.exists():
         raise ValueError(f'Target repository directory does not exist: {repo}')
+    if not repo.is_dir():
+        raise ValueError(f'Target repository path is not a directory: {repo}')
     def git(*args):
         return subprocess.check_output(
             ['git', '-C', str(repo), *args],
@@ -22,16 +24,27 @@ def install(repo):
     hook = pathlib.Path(git('rev-parse', '--path-format=absolute', '--git-path', 'hooks/pre-push'))
     common = pathlib.Path(git('rev-parse', '--path-format=absolute', '--git-common-dir'))
     hook.parent.mkdir(parents=True, exist_ok=True)
-    if hook.is_symlink(): raise ValueError('Refusing to replace a symlinked pre-push hook')
-    previous = hook.read_text(encoding='utf-8') if hook.exists() else ''
     backup = hook.with_name('pre-push.before-worm-guard')
+    scanner = common / 'font-worm-guard.py'
+    if hook.is_symlink():
+        raise ValueError('Refusing to replace a symlinked pre-push hook')
+    if hook.is_dir():
+        raise ValueError('Refusing to replace a pre-push directory')
+    if backup.is_symlink():
+        raise ValueError('Refusing to use a symlinked pre-push backup')
+    if backup.is_dir():
+        raise ValueError('Refusing to use a directory as the pre-push backup')
+    if scanner.is_symlink():
+        raise ValueError('Refusing to overwrite a symlinked scanner copy')
+    if scanner.is_dir():
+        raise ValueError('Refusing to overwrite a directory at the scanner copy path')
+    previous = hook.read_text(encoding='utf-8') if hook.exists() else ''
     if MARK in previous:
         if not backup.exists(): raise ValueError('Existing installation has no backup')
         previous = backup.read_text(encoding='utf-8')
     else:
         if backup.exists(): raise ValueError('Backup already exists; inspect it before installing')
         backup.write_text(previous, encoding='utf-8', newline='\n')
-    scanner = common / 'font-worm-guard.py'
     shutil.copyfile(pathlib.Path(__file__).with_name('worm_guard.py'), scanner)
     python = shlex.quote(pathlib.Path(sys.executable).as_posix())
     guard = shlex.quote(scanner.as_posix())
