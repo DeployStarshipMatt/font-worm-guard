@@ -158,4 +158,54 @@ class GitIntegration(unittest.TestCase):
         refs=subprocess.check_output(['git','--git-dir',str(bare),'for-each-ref','--format=%(refname)'])
         self.assertNotIn(b'blocked',refs)
 
+    def run_installer(self, *args):
+        return subprocess.run(
+            [sys.executable, str(SECURITY / 'install_worm_guard.py'), *args],
+            capture_output=True,
+            text=True,
+        )
+
+    def test_installer_cli_refusals_exit_2_without_traceback(self):
+        # 1. Nonexistent target directory
+        missing = self.run_installer(str(self.root / 'does-not-exist'))
+        self.assertEqual(missing.returncode, 2)
+        self.assertIn('refused', missing.stderr.lower())
+        self.assertNotIn('Traceback', missing.stderr)
+
+        # 2. Non-git directory
+        non_git = self.root / 'plain-dir'
+        non_git.mkdir()
+        not_repo = self.run_installer(str(non_git))
+        self.assertEqual(not_repo.returncode, 2)
+        self.assertIn('not a valid Git repository', not_repo.stderr)
+        self.assertNotIn('Traceback', not_repo.stderr)
+
+        # 3. Pre-existing backup without guard marker
+        hooks_dir = self.repo / '.git/hooks'
+        hooks_dir.mkdir(exist_ok=True)
+        backup = hooks_dir / 'pre-push.before-worm-guard'
+        backup.write_text('#!/bin/sh\necho prior\n', encoding='utf-8')
+        backup_exists = self.run_installer(str(self.repo))
+        self.assertEqual(backup_exists.returncode, 2)
+        self.assertIn('Backup already exists', backup_exists.stderr)
+        self.assertNotIn('Traceback', backup_exists.stderr)
+        backup.unlink()
+
+        # 4. Existing marked hook with missing backup
+        ok = self.run_installer(str(self.repo))
+        self.assertEqual(ok.returncode, 0)
+        backup.unlink()
+        missing_backup = self.run_installer(str(self.repo))
+        self.assertEqual(missing_backup.returncode, 2)
+        self.assertIn('Existing installation has no backup', missing_backup.stderr)
+        self.assertNotIn('Traceback', missing_backup.stderr)
+
+    def test_installer_symlink_hook_refusal_exit_2(self):
+        from unittest import mock
+        with mock.patch.object(pathlib.Path, 'is_symlink', return_value=True):
+            with self.assertRaises(ValueError):
+                installer.install(self.repo)
+            code = installer.main([str(self.repo)])
+            self.assertEqual(code, 2)
+
 if __name__ == '__main__': unittest.main()

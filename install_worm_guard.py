@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Install a trusted scanner copy before the existing pre-push hook."""
+import argparse
 import pathlib
 import shlex
 import shutil
@@ -10,8 +11,14 @@ MARK = '# FONT_WORM_GUARD_V1'
 
 def install(repo):
     repo = pathlib.Path(repo).resolve()
+    if not repo.is_dir():
+        raise ValueError(f'Target repository directory does not exist: {repo}')
     def git(*args):
-        return subprocess.check_output(['git', '-C', str(repo), *args], text=True).strip()
+        return subprocess.check_output(
+            ['git', '-C', str(repo), *args],
+            text=True,
+            stderr=subprocess.PIPE,
+        ).strip()
     hook = pathlib.Path(git('rev-parse', '--path-format=absolute', '--git-path', 'hooks/pre-push'))
     common = pathlib.Path(git('rev-parse', '--path-format=absolute', '--git-common-dir'))
     hook.parent.mkdir(parents=True, exist_ok=True)
@@ -46,5 +53,24 @@ printf '%s\\n' "$worm_guard_refs" | worm_guard_previous_hook "$@"
     print('Preserved the previous pre-push hook locally.')
     return hook
 
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('repo', nargs='?', default='.', help='Target Git repository path (default: .)')
+    args = parser.parse_args(argv)
+    try:
+        install(args.repo)
+        return 0
+    except ValueError as error:
+        print(f'Worm guard install refused: {error}.', file=sys.stderr)
+        return 2
+    except subprocess.CalledProcessError as error:
+        detail = (error.stderr or '').strip()
+        suffix = f': {detail}' if detail else ''
+        print(f'Worm guard install failed: target is not a valid Git repository{suffix}', file=sys.stderr)
+        return 2
+    except OSError as error:
+        print(f'Worm guard install failed ({type(error).__name__}): {error}', file=sys.stderr)
+        return 2
+
 if __name__ == '__main__':
-    install(sys.argv[1] if len(sys.argv) > 1 else '.')
+    sys.exit(main())
