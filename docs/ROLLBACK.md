@@ -28,4 +28,4 @@ If an installed pre-push guard needs to be reverted in a target repository:
 ## 3. Post-Rollback Verification
 
 1. Run `python -B worm_guard.py --repo . --ref HEAD` and confirm exit code `0`.
-2. Confirm `python -B -m unittest discover -s tests -v` passes all 23 tests.
+2. Confirm `python -B -m unittest discover -s tests -v` passes all 27 tests.

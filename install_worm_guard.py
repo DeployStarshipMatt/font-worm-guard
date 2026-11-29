@@ -8,6 +8,29 @@ import subprocess
 import sys
 
 MARK = '# FONT_WORM_GUARD_V1'
+POSIX_SHELLS = {'sh', 'dash', 'ash'}
+
+def legacy_hook_body(previous, backup):
+    """Return the shell body that chains to the preserved pre-push hook.
+
+    Hooks without a shebang or with a POSIX sh shebang are inlined, as Git
+    would run them with sh. Any other interpreter (bash, python, node, env -S,
+    ...) runs the preserved backup file through its own shebang interpreter so
+    the hook text is never parsed by sh.
+    """
+    if not previous.strip():
+        return ':'
+    first = previous.splitlines()[0]
+    parts = first[2:].split(None, 1) if first.startswith('#!') else []
+    if not parts:
+        return previous
+    name = pathlib.PurePosixPath(parts[0]).name
+    if name == 'env' and len(parts) > 1 and not parts[1].startswith('-'):
+        name = parts[1].split()[0]
+    if name in POSIX_SHELLS:
+        return previous
+    command = ' '.join(shlex.quote(part) for part in parts)
+    return f'{command} {shlex.quote(backup.as_posix())} "$@"'
 
 def install(repo):
     repo = pathlib.Path(repo).resolve()
@@ -56,7 +79,7 @@ printf '%s\\n' "$worm_guard_refs" | {python} {guard} --repo "$(git rev-parse --s
 worm_guard_status=$?
 if [ "$worm_guard_status" -ne 0 ]; then exit "$worm_guard_status"; fi
 worm_guard_previous_hook() {{
-{previous if previous.strip() else ':'}
+{legacy_hook_body(previous, backup)}
 }}
 printf '%s\\n' "$worm_guard_refs" | worm_guard_previous_hook "$@"
 '''

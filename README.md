@@ -38,7 +38,11 @@ python install_worm_guard.py /path/to/project
 
 The installer saves a scanner copy in the target repository's Git common
 directory and installs a pre-push wrapper. It preserves the existing hook and
-runs it only after the guard passes. Worktrees share that scanner copy. The
+runs it only after the guard passes. A legacy hook with no shebang or a POSIX
+`sh` shebang is inlined into the wrapper; any other interpreter (for example
+`bash`, `python`, or `/usr/bin/env node`) runs the preserved
+`pre-push.before-worm-guard` file through that interpreter with the original
+arguments and stdin. Worktrees share that scanner copy. The
 installation records your current Python interpreter, so reinstall if you move
 or remove it. Git for Windows supplies the shell needed by the hook.
 

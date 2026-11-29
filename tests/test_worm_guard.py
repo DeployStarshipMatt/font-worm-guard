@@ -158,6 +158,58 @@ class GitIntegration(unittest.TestCase):
         refs=subprocess.check_output(['git','--git-dir',str(bare),'for-each-ref','--format=%(refname)'])
         self.assertNotIn(b'blocked',refs)
 
+    def install_legacy_and_add_remote(self, text):
+        hook=self.repo/'.git/hooks/pre-push'
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text(text,encoding='utf-8',newline='\n')
+        hook.chmod(0o755)
+        installer.install(self.repo)
+        first=hook.read_bytes(); installer.install(self.repo)
+        self.assertEqual(first,hook.read_bytes())
+        bare=self.root/'remote.git'
+        subprocess.run(['git','-c','init.templateDir=','init','--bare','-q',str(bare)],check=True)
+        self.run_git('remote','add','origin',str(bare))
+        return hook, bare
+
+    def test_non_sh_legacy_hook_runs_with_its_own_interpreter(self):
+        # Python syntax is not valid sh, so inlining it into the wrapper would break the push.
+        python=pathlib.Path(sys.executable).as_posix()
+        hook,_=self.install_legacy_and_add_remote(
+            f'#!{python}\nimport sys\n'
+            'open("legacy-stdin.txt","w").write(sys.stdin.read())\n'
+            'open("legacy-args.txt","w").write(" ".join(sys.argv[1:]))\n')
+        self.assertNotIn('import sys',hook.read_text(encoding='utf-8'))
+        self.run_git('push','origin','HEAD:refs/heads/clean')
+        self.assertIn(self.initial,(self.repo/'legacy-stdin.txt').read_text())
+        self.assertTrue((self.repo/'legacy-args.txt').read_text().startswith('origin '))
+        self.write('fake.woff2',b'inert fake font'); self.commit()
+        (self.repo/'legacy-stdin.txt').unlink()
+        result=self.run_git('push','origin','HEAD:refs/heads/blocked',check=False)
+        self.assertNotEqual(result.returncode,0)
+        self.assertFalse((self.repo/'legacy-stdin.txt').exists())
+
+    def test_non_sh_legacy_hook_failure_blocks_push(self):
+        python=pathlib.Path(sys.executable).as_posix()
+        _,bare=self.install_legacy_and_add_remote(f'#!{python}\nimport sys\nsys.exit(7)\n')
+        result=self.run_git('push','origin','HEAD:refs/heads/clean',check=False)
+        self.assertNotEqual(result.returncode,0)
+        refs=subprocess.check_output(['git','--git-dir',str(bare),'for-each-ref','--format=%(refname)'])
+        self.assertNotIn(b'clean',refs)
+
+    def test_legacy_hook_body_inlines_only_posix_sh(self):
+        backup=pathlib.PurePosixPath('/repo/.git/hooks/pre-push.before-worm-guard')
+        body=installer.legacy_hook_body
+        self.assertEqual(body('',backup),':')
+        self.assertEqual(body('  \n',backup),':')
+        for text in ('cat >/dev/null\n','#!/bin/sh\nexit 0\n','#!/usr/bin/env sh\nexit 0\n',
+                     '#!/bin/dash -e\nexit 0\n','#!\nexit 0\n'):
+            self.assertEqual(body(text,backup),text)
+        quoted="/repo/.git/hooks/pre-push.before-worm-guard \"$@\""
+        self.assertEqual(body('#!/bin/bash\n[[ 1 ]]\n',backup),'/bin/bash '+quoted)
+        self.assertEqual(body('#!/usr/bin/env bash\r\n[[ 1 ]]\r\n',backup),'/usr/bin/env bash '+quoted)
+        self.assertEqual(body('#!/usr/bin/env -S node --no-warnings\n',backup),
+                         "/usr/bin/env '-S node --no-warnings' "+quoted)
+
     def run_installer(self, *args):
         return subprocess.run(
             [sys.executable, str(SECURITY / 'install_worm_guard.py'), *args],
