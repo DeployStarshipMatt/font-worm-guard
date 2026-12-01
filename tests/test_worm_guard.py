@@ -140,16 +140,7 @@ class GitIntegration(unittest.TestCase):
             self.assertEqual(self.scan('--pre-push',stdin=data).returncode, 1)
 
     def test_install_and_real_push(self):
-        hook=self.repo/'.git/hooks/pre-push'
-        hook.parent.mkdir(exist_ok=True)
-        hook.write_text('#!/bin/sh\ncat > legacy-stdin.txt\n',encoding='utf-8')
-        hook.chmod(0o755)
-        installer.install(self.repo)
-        first=hook.read_bytes(); installer.install(self.repo)
-        self.assertEqual(first,hook.read_bytes())
-        bare=self.root/'remote.git'
-        subprocess.run(['git','-c','init.templateDir=','init','--bare','-q',str(bare)],check=True)
-        self.run_git('remote','add','origin',str(bare))
+        _, bare = self.install_legacy_and_add_remote('#!/bin/sh\ncat > legacy-stdin.txt\n')
         self.run_git('push','origin','HEAD:refs/heads/clean')
         self.assertIn(self.initial,(self.repo/'legacy-stdin.txt').read_text())
         self.write('fake.woff2',b'inert fake font'); self.commit()
