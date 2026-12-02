@@ -1,15 +1,64 @@
-# Font Worm Guard - Business Plan & Unit Economics
+# Font Worm Guard — Business Plan & Unit Economics
 
-## 1. Product Purpose & Positioning
-- **Product:** Font Worm Guard (`font-worm-guard`)
-- **Scope:** Zero-dependency Python 3.11+ static Git object scanner that detects JavaScript payloads disguised as font binaries and unsafe build hooks fail-closed.
-- **Observed Technical Stack:** Python 3.11+ stdlib (`worm_guard.py`, `install_worm_guard.py`), `unittest` suite (`tests/`).
+> **Truth Status (`INV-04` · last code commit `b20e775` · re-verified `2026-12-01`):** Every module, function, CLI flag, exit code, packaging field, and test count below is **`Observed`** directly in this repository (`worm_guard.py`, `install_worm_guard.py`, `tests/test_worm_guard.py`, `pyproject.toml`, `LICENSE`, `README.md`, `SECURITY.md`, `.github/workflows/tests.yml`, `.github/workflows/ci.yml`, `examples/trusted-base-scan.yml`, `docs/`). Commits after `b20e775` (`ed86063`, `4737e97`, `2f818ef`, and this revision) modify documentation only, so all code-level claims hold at `HEAD`. Because the tool emits **zero** runtime telemetry by design (`docs/MONITORING.md` Section 1), every adoption figure, install count, CI-minute spend, and dollar ROI estimate is **`Unverified`** unless explicitly backed by an owner-recorded inventory or hosted receipt. Local `main` is ahead of `origin/main` (`git rev-list --count origin/main..main` returned `15` at `2f818ef`), so hosted GitHub Actions runs remain **`Unverified`**. Companion documents: [EOS-SCORECARD.md](EOS-SCORECARD.md), [GTM-PLAN.md](GTM-PLAN.md), [MARKETING-PLAYBOOK.md](MARKETING-PLAYBOOK.md), and [DECISION-RATIONALE-LOG.md](DECISION-RATIONALE-LOG.md).
 
-## 2. Unit Economics & Value Model
-- **Cost & Revenue Structure:** Internal supply-chain prevention control ($0 runtime dependency cost) preventing compromised repo ingestion across developer hosts.
-- **Sustainability Principle:** Keep ongoing operational overhead bounded, enforce fail-closed quality gates prior to release, and tie every feature addition to measurable engineering or user outcomes.
+## 1. Product Scope, Capability Matrix & Ideal Customer Profile (ICP)
 
-## 3. Strategic Priorities
-1. Maintain deterministic verification gates on the primary development branch.
-2. Eliminate security, drift, and single-point-of-failure bottlenecks surfaced by periodic audits.
-3. Preserve clear ownership and rollback readiness for every deployable artifact.
+- **Product Identity (`Observed`):** `font-worm-guard` (v`0.1.0`, MIT License in `LICENSE`, internal portfolio security control). A static, stdlib-only Git object scanner and reversible local `pre-push` guard that inspects committed Git objects as raw bytes to flag JavaScript disguised as font binaries and unsafe editor/build execution paths without executing target code or installing dependencies.
+- **Primary ICP (`Observed` in `README.md` and `SECURITY.md`):** Developers and repository maintainers who need to inspect an unfamiliar Git repository or check outgoing local commits before pushing, without opening the repository in an auto-running editor, installing its packages, or running its build scripts.
+- **Secondary ICP (`Inferred` from `docs/rollout.md` steps 2–8 and `examples/trusted-base-scan.yml`):** Security and platform owners rolling out layered repository hygiene across multiple web or service repositories—pairing local `pre-push` hooks in reviewed clones with trusted-base `pull_request_target` CI checks and branch merge rules.
+- **Verified Capability Matrix (`Observed`):**
+
+| Capability & Module | Problem Solved | Tier 1 Verification Surface | Explicit Boundary (`Observed` in `README.md` / `SECURITY.md`) |
+| :--- | :--- | :--- | :--- |
+| Byte-level rule engine (`worm_guard.py`: `font_error()`, `inspect()`) | Detects disguised/appended `.woff`/`.woff2`/`.ttf`/`.otf`/`.eot` containers, the worm global-marker assignment, `.vscode`/`.cursor` `folderOpen` & `task.allowAutomaticTasks` triggers, launch configs loading fonts via `node`/`require`/`readFile*`, oversized/obfuscated/`eval`/`new Function` build configs, and 16+ invisible Variation Selector Supplement Unicode bytes | `Rules` (`12` tests in `tests/test_worm_guard.py`) | Conservative heuristics only; not antivirus or a font sanitizer; legitimate automation can trigger findings; a pass (`0`) is not proof of malware-free code |
+| History-aware Git object scanner (`worm_guard.py`: `git()`, `scan_commits()`, `outgoing()`, `main()`) | Inspects committed blobs via `git ls-tree`, `cat-file --batch`, `rev-list`, `rev-parse`, and `for-each-ref` across `--ref`, `--all-refs`, `--base`, and `--pre-push`, catching payloads added and removed inside a pushed range | `GitIntegration` range & exit tests (`test_added_then_removed_is_blocked`, `test_malformed_fails_closed`, etc.) | Does not scan unstaged/untracked worktree files, installed packages, Git LFS object contents, or submodule contents; `--all-refs` scans branch tips only |
+| Reversible `pre-push` hook installer (`install_worm_guard.py`: `install()`, `legacy_hook_body()`, `main()`) | Copies reviewed `worm_guard.py` to `<git-common-dir>/font-worm-guard.py`, backs up existing `pre-push` to `pre-push.before-worm-guard`, chains POSIX `sh`/`dash`/`ash` or non-`sh` shebang interpreters after guard pass, and refuses symlinks/directories/unexpected backups with exit `2` | `GitIntegration` installer & real-push tests (`test_install_and_real_push`, `test_installer_cli_refusals_exit_2_without_traceback`, `test_installer_symlink_refusals_exit_2`) | Client-side `pre-push` only (bypassable via `--no-verify` or uninstalled clones); server-side `pre-receive` hooks are out of scope |
+| Packaging & CI templates (`pyproject.toml`, `.github/workflows/tests.yml`, `.github/workflows/ci.yml`, `examples/trusted-base-scan.yml`) | Exposes `font-worm-guard` and `install-worm-guard` CLI entrypoints; runs 3-OS verification matrix (`ubuntu-latest`, `windows-latest`, `macos-latest`), manual `gitleaks` security check, and supplies a `pull_request_target` trusted-base PR scan template | `test_pyproject_metadata_and_console_entrypoints` and `WorkflowParity` (`3` tests) | GitHub Actions run post-upload and gate merging rather than initial push; no package-index publish workflow exists |
+
+## 2. Unit Economics, Pricing & Cost Mechanics
+
+- **Pricing & Revenue Model (`Observed`):** MIT-licensed internal security control (`LICENSE`) with **`$0` direct software revenue**. The repository contains no billing, pricing-tier, license-key, entitlement, or hosted-SaaS code (`Observed` absence). No commercial monetization or public package-index publication is planned without an explicit owner decision and dedicated release packet (`DECISION-RATIONALE-LOG.md` `DR-010`).
+- **Value Model (`Inferred` risk-avoidance economics; quantitative ROI `Unverified`):** Economic value comes from **avoided supply-chain compromise**—blocking disguised font payloads and malicious auto-run build hooks before they are pushed or merged across the owner's repositories, without incurring runtime sandbox or dependency overhead. Dollar-denominated avoided incident cost and per-repo adoption savings remain **`Unverified`** because no incident-cost baseline or host-repo inventory is recorded.
+- **Cost Mechanics (`Observed` structure / `Unverified` hosted usage):**
+
+| Cost Category | Verified Driver | Unit Cost / Footprint | Evidence Status |
+| :--- | :--- | :--- | :--- |
+| Third-party runtime dependencies | `pyproject.toml` (`dependencies = []`, `requires-python = ">=3.11"`); `worm_guard.py` and `install_worm_guard.py` import Python stdlib only | **`$0` runtime dependency cost**; zero API keys, databases, or external SaaS services | `Observed` |
+| Build-time packaging tooling | `pyproject.toml` `[build-system]` requires `setuptools>=68` only when installing via PEP 621 packaging; direct script invocation needs zero third-party packages | `$0` (open-source toolchain) | `Observed` |
+| Local verification compute | `python3 -B -m py_compile ...`, `unittest` (`31` tests), and self-scan (`worm_guard.py --repo . --ref HEAD`) | ~7 seconds on local developer hardware (`Ran 31 tests in 6.661s` observed locally) | `Observed` |
+| Hosted CI runner compute | `.github/workflows/tests.yml` (3 OS jobs: `ubuntu-latest`, `windows-latest`, `macos-latest`, `timeout-minutes: 10` each) + manual `.github/workflows/ci.yml` (`ubuntu-latest`, `timeout-minutes: 10`, `gitleaks/gitleaks-action@v2`) | Bounded by 10-minute per-job timeouts; actual billed/free-tier GitHub Actions minutes not yet measured | Structure `Observed`; hosted spend `Unverified` (local `main` unpushed) |
+| Engineering maintenance surface | `3` Python files totaling `655` lines (`worm_guard.py` `148`, `install_worm_guard.py` `120`, `tests/test_worm_guard.py` `387`) plus `21` doc/config/workflow files (`24` tracked files total) | Compact, single-maintainer-auditable codebase (`0` oversized files or cycles in refactor plan) | `Observed` |
+| Operational telemetry & alerting | Zero runtime telemetry (`docs/MONITORING.md` Section 1); optional `CI_ALERT_WEBHOOK_URL` sends one SHA-only POST on manual CI failure | `$0` observability storage/ingestion cost | `Observed` |
+
+## 3. Technical, Security & Business Risk Register
+
+| Risk ID | Risk Description | Tier 1 Evidence | Severity (`Inferred`) | Mitigation & Revisit Trigger |
+| :--- | :--- | :--- | :--- | :--- |
+| `RSK-01` | **Local hook bypass & post-upload CI gap:** Client-side `pre-push` hooks can be skipped (`--no-verify`) or omitted in new clones; GitHub Actions run only after upload, and server-side `pre-receive` is out of scope. | `README.md` ("CI and enforcement boundaries"), `install_worm_guard.py` | High | Pair local hooks with `examples/trusted-base-scan.yml` + required merge checks (`docs/rollout.md` step 7); preserve strict messaging guardrails (`MARKETING-PLAYBOOK.md` Section 5). Revisit if Git host adds server-side `pre-receive` (`DR-006`). |
+| `RSK-02` | **Out-of-scope vectors & novel obfuscation:** Scanner does not inspect installed packages, untracked worktree files, LFS objects, submodules, symlinks, or structurally valid malicious fonts/unseen launch tricks. | `README.md`, `SECURITY.md`, `worm_guard.py` (`font_error()`, `inspect()`) | High | Enforce honest 3-state exit contract (`0` != malware-free) and add regression rules from private inert reproductions (`ADR-001` Decision 4, `DR-003`). |
+| `RSK-03` | **False positives without allowlists:** Conservative heuristics (`>1000`-byte config lines, `eval`/`new Function`, `.vscode` `folderOpen`) can block legitimate build/editor automation, creating developer friction or `--no-verify` bypass pressure. | `README.md` ("What it detects"), `worm_guard.py` lines 48–64 | Medium | Document manual review rather than blanket ignores (`docs/rollout.md` step 5); scope a false-positive triage guide if recurring inert reports appear (`MARKETING-PLAYBOOK.md` Section 4). |
+| `RSK-04` | **Full-history fallback latency on large repos:** Pushing a new branch or unknown remote SHA triggers `git rev-list <tip>` across all reachable commits, which can slow pushes or block on long-deleted historical artifacts. | `worm_guard.py` `outgoing()` lines 108–114, `README.md` | Medium | Document behavior up front in `README.md`; revisit optimization only when real large-repo latency complaints occur (`DR-004`). |
+| `RSK-05` | **Interpreter path & `core.hooksPath` drift:** Installed wrapper pins `sys.executable` at install time (breaking if Python moves) and writes to Git's resolved `hooks/pre-push`, which can affect multiple repos under a shared `core.hooksPath`. | `install_worm_guard.py` lines 55–86, `README.md`, `docs/ROLLBACK.md` Section 2 | Medium | Require `core.hooksPath` review before install (`docs/rollout.md` step 6), document clean rollback (`docs/ROLLBACK.md`), and pin cross-OS interpreter chaining in `GitIntegration` tests (`DR-005`). |
+| `RSK-06` | **Zero-telemetry adoption blindness:** Deliberate zero-telemetry policy prevents automated tracking of host hook coverage, active users, or rule hit rates. | `docs/MONITORING.md` Section 1, `DR-007` | Low | Never add phone-home telemetry; close visibility gap via owner-run local `# FONT_WORM_GUARD_V1` marker inventory (`GTM-PLAN.md` Section 4 gate 2) recorded in [EOS-SCORECARD.md](EOS-SCORECARD.md). |
+| `RSK-07` | **Unverified hosted CI state:** Local `main` is ahead of `origin/main` (`>= 15` unpushed commits), leaving hosted 3-OS `tests.yml` and manual `ci.yml` (`gitleaks`) execution unconfirmed on the remote host. | `git rev-list --count origin/main..main`, `.github/workflows/tests.yml`, `.github/workflows/ci.yml` | Medium | Keep hosted CI labeled `Unverified` until owner approves push and records green hosted receipts pinned to the pushed SHA. |
+
+## 4. Operating Priorities & Next-Proof Gates
+
+1. **Close Hosted CI Proof (`Unverified` -> `Observed`):** After owner release approval, push `main` and record one green 3-OS `.github/workflows/tests.yml` run plus one manual `.github/workflows/ci.yml` run (with `gitleaks`) pinned to the pushed commit SHA.
+2. **Establish Owner Host-Repo Hook Inventory (`Unverified` -> `Observed`):** Run the local `# FONT_WORM_GUARD_V1` marker audit (`GTM-PLAN.md` Section 4 gate 2) across owner repositories and log the guarded/total ratio in [EOS-SCORECARD.md](EOS-SCORECARD.md).
+3. **Preserve `ADR-001` Architecture Invariants (`Observed` baseline):** Keep `dependencies = []`, static byte-only Git object reads, fail-closed `0`/`1`/`2` exit semantics, reversible `pre-push` chaining, and `WorkflowParity` CI lockstep across all code changes.
+4. **Close Documented Enablement Gaps via Scoped Packets (`Observed` gaps from `MARKETING-PLAYBOOK.md` Section 4):** If adoption expands beyond local owner repositories, add a rule-by-rule inert-fixture reference, a false-positive triage guide, and a `0.1.0` `CHANGELOG`—and publish to a package index only after explicit owner approval (`DR-010`).
+
+## 5. Re-Verification Recipe (`Observed` Baseline)
+
+Run from a clean checkout of this repository (verified at `2f818ef`, code unchanged since `b20e775`, on `2026-12-01`):
+
+| Business Plan Claim | Verification Command | Expected Result |
+| :--- | :--- | :--- |
+| Zero runtime dependencies | `grep -n '^dependencies' pyproject.toml` | `12:dependencies = []` |
+| Compact Python footprint (`655` lines) | `wc -l worm_guard.py install_worm_guard.py tests/test_worm_guard.py` | `148`, `120`, `387` (`655 total`) |
+| Offline test suite green (`31` tests) | `python3 -B -m unittest discover -s tests -v` | `Ran 31 tests`, `OK`, exit `0` |
+| Self-scan & history range clean | `python3 -B worm_guard.py --repo . --ref HEAD --base 1ee89c7` | `0 finding(s)`, exit `0` |
+| Code unchanged since `b20e775` | `git diff --stat b20e775 HEAD -- . ':(exclude)*.md'` | empty output |
+| Hosted CI still `Unverified` | `git rev-list --count origin/main..main` | `> 0` means local `main` is unpushed |
