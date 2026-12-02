@@ -1,4 +1,6 @@
+import ast
 import pathlib
+import re
 import struct
 import subprocess
 import sys
@@ -383,5 +385,180 @@ class WorkflowParity(unittest.TestCase):
             self.assertIn('fetch-depth: 0', text)
             refs.update(found)
         self.assertEqual(len(refs), 1, refs)
+
+NA_AARRR_STAGES = ('Acquisition', 'Referral', 'Revenue')
+UNVERIFIED_AARRR_STAGES = ('Activation', 'Retention')
+NOT_ADOPTED_BRICKS = (
+    'gtm-seo-attribution-kit',
+    'rev-billing-subscriptions',
+    'ops-embedded-scorecard-l10',
+    'ops-feedback-ids-autofix',
+)
+BUSINESS_DOCS = (
+    'BUSINESS-PLAN.md',
+    'EOS-SCORECARD.md',
+    'GTM-PLAN.md',
+    'MARKETING-PLAYBOOK.md',
+    'DECISION-RATIONALE-LOG.md',
+)
+GROWTH_PATH_RE = re.compile(
+    r'(?:attribution|utm|seo|analytics|billing|entitlement|stripe|checkout|subscription|paywall)',
+    re.I,
+)
+GROWTH_CODE_RE = re.compile(
+    r'(?:\butm' + r'_(?:source|medium|campaign)\b|entitlements?|subscriptions?|billing|paywall)',
+    re.I,
+)
+FORBIDDEN_MODULES = frozenset({
+    'stripe', 'analytics', 'segment', 'posthog', 'mixpanel',
+    'urllib', 'http', 'socket', 'smtplib', 'ftplib', 'requests', 'httpx', 'aiohttp',
+})
+WEB_SURFACE_SUFFIXES = ('.html', '.htm', '.js', '.mjs', '.cjs', '.jsx', '.ts', '.tsx', '.vue', '.svelte', '.css')
+DOC_SUFFIXES = ('.md', '.markdown', '.mdx', '.rst')
+PERSONAL_PATH_RE = re.compile(r'(?:/Users/|/home/|[A-Za-z]:\\Users\\)')
+MD_LINK_RE = re.compile(r'\[[^\]]+\]\(([^)\s]+)\)')
+
+
+def forbidden_python_imports(source):
+    tree = ast.parse(source)
+    found = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names = [alias.name for alias in node.names]
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            names = [node.module]
+        else:
+            continue
+        for mod in names:
+            if mod.split('.', 1)[0] in FORBIDDEN_MODULES:
+                found.append(mod)
+    return sorted(set(found))
+
+
+def growth_surface_violations(tracked):
+    """Flag tracked files contradicting GTM-PLAN §3 no-growth/billing/web/network claims."""
+    violations = []
+    for rel, text in sorted(tracked.items()):
+        low = rel.lower()
+        if low.endswith(DOC_SUFFIXES):
+            continue
+        if GROWTH_PATH_RE.search(low):
+            violations.append(f'{rel}: growth/billing path')
+        elif low.endswith(WEB_SURFACE_SUFFIXES) or pathlib.PurePosixPath(low).name == 'package.json':
+            violations.append(f'{rel}: web/UI surface')
+        elif low.endswith('.py') and not low.startswith('tests/'):
+            try:
+                bad_imports = forbidden_python_imports(text)
+            except SyntaxError:
+                violations.append(f'{rel}: unparseable Python source')
+                continue
+            if bad_imports:
+                violations.append(f'{rel}: forbidden network/growth import ({", ".join(bad_imports)})')
+            elif GROWTH_CODE_RE.search(text):
+                violations.append(f'{rel}: growth/billing code')
+    return violations
+
+
+def gtm_aarrr_section(text):
+    match = re.search(r'^## 3\. Funnel & AARRR.*?(?=^## |\Z)', text, re.M | re.S)
+    return match.group(0) if match else ''
+
+
+def broken_doc_links(doc_path, text, repo_root):
+    broken = []
+    root_resolved = repo_root.resolve()
+    for target in MD_LINK_RE.findall(text):
+        if target.startswith(('http://', 'https://', 'mailto:', '#')):
+            continue
+        clean = target.split('#', 1)[0]
+        if not clean:
+            continue
+        resolved = (doc_path.parent / clean).resolve()
+        try:
+            resolved.relative_to(root_resolved)
+        except ValueError:
+            broken.append(target)
+            continue
+        if not resolved.exists():
+            broken.append(target)
+    return broken
+
+
+class BusinessDocGuards(unittest.TestCase):
+    """Pin PAPER-AARRR-2007 N/A & zero-telemetry doc claims against the live tracked tree."""
+
+    def test_gtm_aarrr_boundary_matches_tracked_tree(self):
+        gtm_text = (SECURITY / 'docs' / 'business' / 'GTM-PLAN.md').read_text(encoding='utf-8')
+        section = gtm_aarrr_section(gtm_text)
+        self.assertTrue(section, 'docs/business/GTM-PLAN.md must keep Section 3 AARRR Readiness')
+        for stage in NA_AARRR_STAGES:
+            self.assertRegex(
+                section,
+                rf'(?m)^\| {stage} \| Not applicable \(`Observed`[^|]*\|',
+                f'Section 3 must record {stage} as Not applicable (Observed)',
+            )
+        for stage in UNVERIFIED_AARRR_STAGES:
+            self.assertRegex(
+                section,
+                rf'(?m)^\| {stage} \| [^|]*`Unverified`[^|]*\|',
+                f'Section 3 must mark live {stage} rate Unverified',
+            )
+        for brick in NOT_ADOPTED_BRICKS:
+            self.assertIn(brick, section)
+        self.assertIn('DR-012', section)
+        rationale = (SECURITY / 'docs' / 'business' / 'DECISION-RATIONALE-LOG.md').read_text(encoding='utf-8')
+        self.assertIn('| `DR-012` |', rationale)
+        listed = subprocess.run(
+            ['git', 'ls-files', '-z'], cwd=SECURITY, check=True, capture_output=True
+        ).stdout.decode('utf-8').split('\0')
+        tracked = {
+            rel: (SECURITY / rel).read_text(encoding='utf-8', errors='ignore')
+            for rel in listed if rel and (SECURITY / rel).is_file()
+        }
+        self.assertIn('worm_guard.py', tracked)
+        self.assertIn('install_worm_guard.py', tracked)
+        self.assertEqual(growth_surface_violations(tracked), [])
+
+    def test_growth_surface_detector_rejects_negative_and_boundary_cases(self):
+        clean = {
+            'worm_guard.py': 'import argparse\nimport pathlib\n',
+            'docs/business/GTM-PLAN.md': 'billing stripe subscription ' + 'utm_' + 'source\n',
+            'tests/test_sample.py': 'subscription = None\nimport socket\n',
+            '.github/workflows/ci.yml': 'uses: actions/checkout@v4\n',
+        }
+        self.assertEqual(growth_surface_violations({}), [])
+        self.assertEqual(growth_surface_violations(clean), [])
+        bad_cases = (
+            ('src/lib/growth/attribution.py', ''),
+            ('billing/entitlements.py', ''),
+            ('web/index.html', ''),
+            ('package.json', '{}'),
+            ('worm_guard.py', 'import stripe\n'),
+            ('worm_guard.py', 'from urllib.request import urlopen\n'),
+            ('worm_guard.py', 'import socket\n'),
+            ('worm_guard.py', "params = {'" + 'utm_' + "source': 'x'}\n"),
+            ('worm_guard.py', 'def check_entitlement(user):\n    pass\n'),
+            ('worm_guard.py', 'def broken(:\n'),
+        )
+        for rel, text in bad_cases:
+            with self.subTest(rel=rel, text=text):
+                self.assertEqual(len(growth_surface_violations({rel: text})), 1)
+        self.assertEqual(gtm_aarrr_section(''), '')
+        self.assertEqual(gtm_aarrr_section('## 2. Other\nx\n'), '')
+        trimmed = gtm_aarrr_section('## 3. Funnel & AARRR\n| Revenue |\n## 4. Next\n| Acquisition |\n')
+        self.assertIn('Revenue', trimmed)
+        self.assertNotIn('Acquisition', trimmed)
+
+    def test_business_docs_links_and_clean_room_paths(self):
+        biz_dir = SECURITY / 'docs' / 'business'
+        for name in BUSINESS_DOCS:
+            doc_path = biz_dir / name
+            self.assertTrue(doc_path.is_file(), f'Missing {name}')
+            text = doc_path.read_text(encoding='utf-8')
+            self.assertEqual(broken_doc_links(doc_path, text, SECURITY), [], f'Broken link in {name}')
+            self.assertIsNone(PERSONAL_PATH_RE.search(text), f'Personal OS path leak in {name}')
+        sample = biz_dir / 'GTM-PLAN.md'
+        probe = '[ok](https://example.invalid) [anc](#s) [miss](NO-SUCH.md) [esc](../../../../etc/passwd)'
+        self.assertEqual(broken_doc_links(sample, probe, SECURITY), ['NO-SUCH.md', '../../../../etc/passwd'])
 
 if __name__ == '__main__': unittest.main()
