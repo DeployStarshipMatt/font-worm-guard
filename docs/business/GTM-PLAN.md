@@ -1,6 +1,6 @@
 # Font Worm Guard — Go-To-Market & Distribution Plan
 
-> **Truth Status (`INV-04` · last code/test commit `aa6469f` · runtime modules unchanged since `1cb5d96` · re-verified `2026-12-02`):** Every module, flag, exit code, and verification gate below is **`Observed`** directly in this repository (`README.md`, `worm_guard.py`, `install_worm_guard.py`, `tests/test_worm_guard.py`, `pyproject.toml`, `.github/workflows/tests.yml`, `.github/workflows/ci.yml`, `examples/trusted-base-scan.yml`, `docs/`). Every commit after `aa6469f` changes only `docs/**/*.md`, so code-level and test-level facts hold at `HEAD`. Section 5 lists the command that re-proves each `Observed` runtime claim. The tool emits **zero** runtime telemetry by design (`docs/MONITORING.md` Section 1), so every adoption, install, download, and conversion figure is **`Unverified`** and must stay that way until an opt-in, privacy-preserving source exists. Local `main` has not been pushed (`git rev-list --count origin/main..main` returned `17` at `aa6469f`), so the hosted repository state and hosted CI runs are also **`Unverified`**.
+> **Truth Status (`INV-04` · last code/test commit `5f36a9b` · runtime modules unchanged since `1cb5d96` · re-verified `2026-12-02`):** Every module, flag, exit code, and verification gate below is **`Observed`** directly in this repository (`README.md`, `worm_guard.py`, `install_worm_guard.py`, `tests/test_worm_guard.py`, `pyproject.toml`, `.github/workflows/tests.yml`, `.github/workflows/ci.yml`, `examples/trusted-base-scan.yml`, `docs/`). Every commit after `5f36a9b` changes only `docs/**/*.md`, so code-level and test-level facts hold at `HEAD`. Section 5 lists the command that re-proves each `Observed` runtime claim. The tool emits **zero** runtime telemetry by design (`docs/MONITORING.md` Section 1), so every adoption, install, download, and conversion figure is **`Unverified`** and must stay that way until an opt-in, privacy-preserving source exists. Local `main` has not been pushed (`git rev-list --count origin/main..main` returned `19` at `5f36a9b`), so the hosted repository state and hosted CI runs are also **`Unverified`**.
 
 ## 1. Target Users & Positioning (ICP)
 
@@ -22,8 +22,8 @@ The tool is not antivirus, a font sanitizer, dependency analysis, or attacker at
 
 | Channel | Verified Repo Asset | Weekly Owner Metric | Current Telemetry / Verification Status |
 | :--- | :--- | :--- | :--- |
-| Source clone / download from Git host | `README.md` quick start, `LICENSE`, `SECURITY.md` | Clean self-scan `python -B worm_guard.py --repo . --ref HEAD` exit `0` on `main` | `Observed` locally: exit `0`, `0 finding(s)` at `aa6469f`; repository visibility, clones, stars, and traffic `Unverified` (not inspected; no telemetry) |
-| Local pre-push hook in reviewed clones | `install_worm_guard.py`, `docs/rollout.md` step 6, `docs/ROLLBACK.md` Section 2 | Installer and real-push rejection tests pass (`GitIntegration` in `tests/test_worm_guard.py`) | `Observed`: `Ran 34 tests ... OK` at `aa6469f` (`python3 -B -m unittest discover -s tests -v`); installed-hook count across host repos `Unverified` |
+| Source clone / download from Git host | `README.md` quick start, `LICENSE`, `SECURITY.md` | Clean self-scan `python -B worm_guard.py --repo . --ref HEAD` exit `0` on `main` | `Observed` locally: exit `0`, `0 finding(s)` at `5f36a9b`; repository visibility, clones, stars, and traffic `Unverified` (not inspected; no telemetry) |
+| Local pre-push hook in reviewed clones | `install_worm_guard.py`, `docs/rollout.md` step 6, `docs/ROLLBACK.md` Section 2 | Installer and real-push rejection tests pass (`GitIntegration` in `tests/test_worm_guard.py`) | `Observed`: `Ran 34 tests ... OK` at `5f36a9b` (`python3 -B -m unittest discover -s tests -v`); installed-hook count across host repos `Unverified` |
 | Trusted-base CI template for PRs | `examples/trusted-base-scan.yml`, `README.md` "CI and enforcement boundaries" | Template reviewed and present on the default branch before PRs depend on it | Template `Observed`; downstream adoption `Unverified` |
 | Python package console scripts | `pyproject.toml` (`font-worm-guard`, `install-worm-guard`, `0.1.0`) | Entry-point metadata test passes (`test_pyproject_metadata_and_console_entrypoints`) | Metadata `Observed`; package-index publication and downloads `Unverified` (no publish workflow) |
 | Portfolio-internal reuse (archetype `internal`) | `docs/business/BUSINESS-PLAN.md`, `docs/business/EOS-SCORECARD.md` | EOS scorecard rows (test pass rate `100%`, external dependencies `0`) | Scorecard formulas `Observed`; "Hook Coverage Across Host Repos" value `Unverified` (no inventory source) |
@@ -65,14 +65,14 @@ The AARRR funnel model (Acquisition, Activation, Retention, Referral, Revenue) a
 
 ## 5. Re-Verification Recipe (`Observed` claims)
 
-Run from a clean checkout of this repository. The expected results were observed at `aa6469f` on `2026-12-02`; a mismatch means this plan needs an update.
+Run from a clean checkout of this repository. The expected results were observed at `5f36a9b` on `2026-12-02`; a mismatch means this plan needs an update.
 
 | Claim | Command | Expected Result |
 | :--- | :--- | :--- |
 | Suite green | `python3 -B -m unittest discover -s tests -v` | `Ran 34 tests`, `OK`, exit `0` |
 | Self-scan clean | `python3 -B worm_guard.py --repo . --ref HEAD` | `0 finding(s)`, exit `0` |
 | Range scan clean | `python3 -B worm_guard.py --repo . --ref HEAD --base 1ee89c7` | `0 finding(s)`, exit `0` |
-| Code & tests unchanged since last code commit | `git diff --stat aa6469f HEAD -- . ':(exclude)*.md'` | empty output |
+| Code & tests unchanged since last code commit | `git diff --stat 5f36a9b HEAD -- . ':(exclude)*.md'` | empty output |
 | Runtime modules unchanged since `1cb5d96` | `git diff --stat 1cb5d96 HEAD -- worm_guard.py install_worm_guard.py` | empty output |
 | Hosted state still `Unverified` | `git rev-list --count origin/main..main` | any value above `0` keeps hosted CI `Unverified` |
 | No runtime dependencies | `grep -n '^dependencies' pyproject.toml` | `dependencies = []` |

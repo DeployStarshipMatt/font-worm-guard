@@ -1,6 +1,6 @@
 # Font Worm Guard — Marketing & Messaging Playbook
 
-> **Truth Status (`INV-04` · last code/test commit `aa6469f` · runtime modules unchanged since `1cb5d96` · re-verified `2026-12-02`):** Messaging pillars below quote or paraphrase behavior **`Observed`** in `README.md`, `SECURITY.md`, `worm_guard.py`, `install_worm_guard.py`, and `tests/test_worm_guard.py`. No campaign, audience, or engagement data exists: the tool collects no telemetry, and there is no analytics code. Every reach or conversion number is **`Unverified`**. Audience needs marked `Inferred` are reasoned from the docs, not measured. Positioning, channels, and the re-verification commands are in [GTM-PLAN.md](GTM-PLAN.md). The reason behind each system is in [DECISION-RATIONALE-LOG.md](DECISION-RATIONALE-LOG.md).
+> **Truth Status (`INV-04` · last code/test commit `5f36a9b` · runtime modules unchanged since `1cb5d96` · re-verified `2026-12-02`):** Messaging pillars below quote or paraphrase behavior **`Observed`** in `README.md`, `SECURITY.md`, `worm_guard.py`, `install_worm_guard.py`, and `tests/test_worm_guard.py`. No campaign, audience, or engagement data exists: the tool collects no telemetry, and there is no analytics code. Every reach or conversion number is **`Unverified`**. Audience needs marked `Inferred` are reasoned from the docs, not measured. Positioning, channels, and the re-verification commands are in [GTM-PLAN.md](GTM-PLAN.md). The reason behind each system is in [DECISION-RATIONALE-LOG.md](DECISION-RATIONALE-LOG.md).
 
 ## 1. One-Line Positioning
 
@@ -39,8 +39,8 @@
 
 | Metric | Source | Status |
 | :--- | :--- | :--- |
-| Test suite green on `main` | `python3 -B -m unittest discover -s tests -v` | `Observed` `Ran 34 tests ... OK` at `aa6469f` (runtime code unchanged since `1cb5d96`); hosted run `Unverified` |
-| Self-scan clean on `main` | `python3 -B worm_guard.py --repo . --ref HEAD` | `Observed` locally: exit `0`, `0 finding(s)` at `aa6469f`; same gate runs in `tests.yml` / `ci.yml`, hosted run `Unverified` |
+| Test suite green on `main` | `python3 -B -m unittest discover -s tests -v` | `Observed` `Ran 34 tests ... OK` at `5f36a9b` (runtime code unchanged since `1cb5d96`); hosted run `Unverified` |
+| Self-scan clean on `main` | `python3 -B worm_guard.py --repo . --ref HEAD` | `Observed` locally: exit `0`, `0 finding(s)` at `5f36a9b`; same gate runs in `tests.yml` / `ci.yml`, hosted run `Unverified` |
 | Public repo interest (stars, issues, traffic) | Git-host UI, recorded by hand as `Tier 2` | `Unverified`, not collected |
 | Hook installs across owner repos | Owner-run local marker inventory (`GTM-PLAN.md` Section 4, gate 2) | `Unverified`, no inventory yet |
 | False-positive reports | Issues filed with inert reproductions (`SECURITY.md`) | `Unverified`, no issue data reviewed |

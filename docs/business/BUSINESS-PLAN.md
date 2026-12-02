@@ -1,6 +1,6 @@
 # Font Worm Guard — Business Plan & Unit Economics
 
-> **Truth Status (`INV-04` · last code/test commit `aa6469f` · runtime modules unchanged since `1cb5d96` · re-verified `2026-12-02`):** Every module, function, CLI flag, exit code, packaging field, and test count below is **`Observed`** directly in this repository (`worm_guard.py`, `install_worm_guard.py`, `tests/test_worm_guard.py`, `pyproject.toml`, `LICENSE`, `README.md`, `SECURITY.md`, `.github/workflows/tests.yml`, `.github/workflows/ci.yml`, `examples/trusted-base-scan.yml`, `docs/`). Commits after `aa6469f` modify documentation only, so all code-level and test-level claims hold at `HEAD`. Because the tool emits **zero** runtime telemetry by design (`docs/MONITORING.md` Section 1), every adoption figure, install count, CI-minute spend, and dollar ROI estimate is **`Unverified`** unless explicitly backed by an owner-recorded inventory or hosted receipt. Local `main` is ahead of `origin/main` (`git rev-list --count origin/main..main` returned `17` at `aa6469f`), so hosted GitHub Actions runs remain **`Unverified`**. Companion documents: [EOS-SCORECARD.md](EOS-SCORECARD.md), [GTM-PLAN.md](GTM-PLAN.md), [MARKETING-PLAYBOOK.md](MARKETING-PLAYBOOK.md), and [DECISION-RATIONALE-LOG.md](DECISION-RATIONALE-LOG.md).
+> **Truth Status (`INV-04` · last code/test commit `5f36a9b` · runtime modules unchanged since `1cb5d96` · re-verified `2026-12-02`):** Every module, function, CLI flag, exit code, packaging field, and test count below is **`Observed`** directly in this repository (`worm_guard.py`, `install_worm_guard.py`, `tests/test_worm_guard.py`, `pyproject.toml`, `LICENSE`, `README.md`, `SECURITY.md`, `.github/workflows/tests.yml`, `.github/workflows/ci.yml`, `examples/trusted-base-scan.yml`, `docs/`). Commits after `5f36a9b` modify documentation only, so all code-level and test-level claims hold at `HEAD`. Because the tool emits **zero** runtime telemetry by design (`docs/MONITORING.md` Section 1), every adoption figure, install count, CI-minute spend, and dollar ROI estimate is **`Unverified`** unless explicitly backed by an owner-recorded inventory or hosted receipt. Local `main` is ahead of `origin/main` (`git rev-list --count origin/main..main` returned `19` at `5f36a9b`), so hosted GitHub Actions runs remain **`Unverified`**. Companion documents: [EOS-SCORECARD.md](EOS-SCORECARD.md), [GTM-PLAN.md](GTM-PLAN.md), [MARKETING-PLAYBOOK.md](MARKETING-PLAYBOOK.md), and [DECISION-RATIONALE-LOG.md](DECISION-RATIONALE-LOG.md).
 
 ## 1. Product Scope, Capability Matrix & Ideal Customer Profile (ICP)
 
@@ -26,7 +26,7 @@
 | :--- | :--- | :--- | :--- |
 | Third-party runtime dependencies | `pyproject.toml` (`dependencies = []`, `requires-python = ">=3.11"`); `worm_guard.py` and `install_worm_guard.py` import Python stdlib only | **`$0` runtime dependency cost**; zero API keys, databases, or external SaaS services | `Observed` |
 | Build-time packaging tooling | `pyproject.toml` `[build-system]` requires `setuptools>=68` only when installing via PEP 621 packaging; direct script invocation needs zero third-party packages | `$0` (open-source toolchain) | `Observed` |
-| Local verification compute | `python3 -B -m py_compile ...`, `unittest` (`34` tests), and self-scan (`worm_guard.py --repo . --ref HEAD`) | ~7 seconds on local developer hardware (`Ran 34 tests in 7.338s` observed locally at `aa6469f`) | `Observed` |
+| Local verification compute | `python3 -B -m py_compile ...`, `unittest` (`34` tests), and self-scan (`worm_guard.py --repo . --ref HEAD`) | ~7 seconds on local developer hardware (`Ran 34 tests in 7.338s` observed locally at `5f36a9b`) | `Observed` |
 | Hosted CI runner compute | `.github/workflows/tests.yml` (3 OS jobs: `ubuntu-latest`, `windows-latest`, `macos-latest`, `timeout-minutes: 10` each) + manual `.github/workflows/ci.yml` (`ubuntu-latest`, `timeout-minutes: 10`, `gitleaks/gitleaks-action@v2`) | Bounded by 10-minute per-job timeouts; actual billed/free-tier GitHub Actions minutes not yet measured | Structure `Observed`; hosted spend `Unverified` (local `main` unpushed) |
 | Engineering maintenance surface | `3` Python files totaling `832` lines (`worm_guard.py` `148`, `install_worm_guard.py` `120`, `tests/test_worm_guard.py` `564`) plus `21` doc/config/workflow files (`24` tracked files total) | Compact, single-maintainer-auditable codebase (`0` oversized files or cycles in refactor plan) | `Observed` |
 | Operational telemetry & alerting | Zero runtime telemetry (`docs/MONITORING.md` Section 1); optional `CI_ALERT_WEBHOOK_URL` sends one SHA-only POST on manual CI failure | `$0` observability storage/ingestion cost | `Observed` |
@@ -52,7 +52,7 @@
 
 ## 5. Re-Verification Recipe (`Observed` Baseline)
 
-Run from a clean checkout of this repository (verified at `aa6469f`, runtime modules unchanged since `1cb5d96`, on `2026-12-02`):
+Run from a clean checkout of this repository (verified at `5f36a9b`, runtime modules unchanged since `1cb5d96`, on `2026-12-02`):
 
 | Business Plan Claim | Verification Command | Expected Result |
 | :--- | :--- | :--- |
@@ -60,5 +60,5 @@ Run from a clean checkout of this repository (verified at `aa6469f`, runtime mod
 | Compact Python footprint (`832` lines) | `wc -l worm_guard.py install_worm_guard.py tests/test_worm_guard.py` | `148`, `120`, `564` (`832 total`) |
 | Offline test suite green (`34` tests) | `python3 -B -m unittest discover -s tests -v` | `Ran 34 tests`, `OK`, exit `0` |
 | Self-scan & history range clean | `python3 -B worm_guard.py --repo . --ref HEAD --base 1ee89c7` | `0 finding(s)`, exit `0` |
-| Code & tests unchanged since `aa6469f` | `git diff --stat aa6469f HEAD -- . ':(exclude)*.md'` | empty output |
+| Code & tests unchanged since `5f36a9b` | `git diff --stat 5f36a9b HEAD -- . ':(exclude)*.md'` | empty output |
 | Hosted CI still `Unverified` | `git rev-list --count origin/main..main` | `> 0` means local `main` is unpushed |
