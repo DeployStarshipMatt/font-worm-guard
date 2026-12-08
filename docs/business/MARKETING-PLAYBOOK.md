@@ -1,6 +1,6 @@
 # Font Worm Guard — Marketing & Messaging Playbook
 
-> **Truth Status (`INV-04` · last code/test commit `5f36a9b` · runtime modules unchanged since `1cb5d96` · re-verified `2026-12-02`):** Messaging pillars below quote or paraphrase behavior **`Observed`** in `README.md`, `SECURITY.md`, `worm_guard.py`, `install_worm_guard.py`, and `tests/test_worm_guard.py`. No campaign, audience, or engagement data exists: the tool collects no telemetry, and there is no analytics code. Every reach or conversion number is **`Unverified`**. Audience needs marked `Inferred` are reasoned from the docs, not measured. Positioning, channels, and the re-verification commands are in [GTM-PLAN.md](GTM-PLAN.md). The reason behind each system is in [DECISION-RATIONALE-LOG.md](DECISION-RATIONALE-LOG.md).
+> **Verification Status (last code/test commit `5f36a9b` · last CI workflow commit `44525578` · runtime modules unchanged since `1cb5d96` · re-verified `2026-12-07`):** Messaging pillars below cite modules, tests, workflows, or docs **`Observed`** in this repository (`README.md`, `SECURITY.md`, `worm_guard.py`, `install_worm_guard.py`, `tests/test_worm_guard.py`, `.github/workflows/`, `docs/`). Commits after `44525578` only edit documentation. Any claim about adoption, install counts, detection rates, or hosted CI results stays **`Unverified`** until backed by an opt-in owner record or hosted CI receipt.
 
 ## 1. One-Line Positioning
 
@@ -8,7 +8,7 @@
 
 ## 2. Messaging Pillars (each bound to code proof)
 
-| Pillar | Claim We May Make | Tier 1 Proof | Claim We Must NOT Make |
+| Pillar | Claim We May Make | Repository Proof | Claim We Must NOT Make |
 | :--- | :--- | :--- | :--- |
 | Zero execution | Inspects Git objects as bytes; never runs project scripts, installs packages, loads fonts, or sends findings to any service | `worm_guard.py` docstring, `git()` plumbing, and imports (no network module); `ADR-001` Decision 1; `README.md` opening paragraph | "Sandboxed" or "safe to open the project afterwards" |
 | Zero dependencies | Python 3.11+ standard library and `git` only | `pyproject.toml` `requires-python = ">=3.11"` and `dependencies = []`; `EOS-SCORECARD.md` row "External Dependency Count = 0" | "Works without Git" or "works on Python < 3.11" |
@@ -26,21 +26,21 @@
 ## 4. Content Assets (existing vs. gaps)
 
 - **Existing (`Observed`):** `README.md`, `docs/rollout.md` (8-step safe rollout), `docs/ROLLBACK.md`, `SECURITY.md` (responsible reporting and attribution cautions), `examples/trusted-base-scan.yml`, `docs/adrs/ADR-001-architecture-boundaries.md`.
-- **Gaps (`Observed` absence; create only via scoped packets):** a rule-by-rule explainer that maps each `inspect()` / `font_error()` rule string to an inert example (the `README.md` "What it detects" list is a summary only); a false-positive triage guide (the README says legitimate automation can be flagged); a `CHANGELOG` for `0.1.0` and later versions.
+- **Gaps (`Observed` absence; create only via reviewed changes):** a rule-by-rule explainer that maps each `inspect()` / `font_error()` rule string to an inert example (the `README.md` "What it detects" list is a summary only); a false-positive triage guide (the README says legitimate automation can be flagged); a `CHANGELOG` for `0.1.0` and later versions.
 
 ## 5. Content Rules (non-negotiable)
 
 1. **Synthetic only:** Use only the inert byte fixtures from `tests/test_worm_guard.py`. Never publish payload samples, private incident signatures, project allowlists, customer details, or claims about third parties (`README.md` "What it detects").
 2. **No attribution:** Do not name or imply attackers. Commit authors, domains, and accounts are leads, not identities (`SECURITY.md` last paragraph).
 3. **Keep the boundary sentence:** Any material that mentions CI must say that GitHub Actions run after upload and that a CI workflow alone does not block every upload (`README.md` "CI and enforcement boundaries").
-4. **No invented metrics:** No install counts, "trusted by" logos, or detection-rate percentages unless a recorded `Tier 2` signal backs them, labeled `Unverified` until reconciled.
+4. **No invented metrics:** No install counts, "trusted by" logos, or detection-rate percentages unless a recorded manual public signal backs them, labeled `Unverified` until reconciled.
 
 ## 6. Weekly Marketing Cadence & Metrics
 
 | Metric | Source | Status |
 | :--- | :--- | :--- |
-| Test suite green on `main` | `python3 -B -m unittest discover -s tests -v` | `Observed` `Ran 34 tests ... OK` at `5f36a9b` (runtime code unchanged since `1cb5d96`); hosted run `Unverified` |
-| Self-scan clean on `main` | `python3 -B worm_guard.py --repo . --ref HEAD` | `Observed` locally: exit `0`, `0 finding(s)` at `5f36a9b`; same gate runs in `tests.yml` / `ci.yml`, hosted run `Unverified` |
-| Public repo interest (stars, issues, traffic) | Git-host UI, recorded by hand as `Tier 2` | `Unverified`, not collected |
+| Test suite green on `main` | `python3 -B -m unittest discover -s tests -v` | `Observed` `Ran 34 tests ... OK` at `44525578` (code/tests unchanged since `5f36a9b`, runtime modules unchanged since `1cb5d96`); hosted run `Unverified` |
+| Self-scan clean on `main` | `python3 -B worm_guard.py --repo . --ref HEAD` | `Observed` locally: exit `0`, `0 finding(s)` at `44525578`; same gate runs in `tests.yml` / `ci.yml`, hosted run `Unverified` |
+| Public repo interest (stars, issues, traffic) | Git-host UI, recorded by hand as manual public signal | `Unverified`, not collected |
 | Hook installs across owner repos | Owner-run local marker inventory (`GTM-PLAN.md` Section 4, gate 2) | `Unverified`, no inventory yet |
 | False-positive reports | Issues filed with inert reproductions (`SECURITY.md`) | `Unverified`, no issue data reviewed |
