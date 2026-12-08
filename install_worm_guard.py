@@ -4,6 +4,7 @@ import argparse
 import pathlib
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 
@@ -40,6 +41,13 @@ def legacy_hook_body(previous, backup):
     command = ' '.join(shlex.quote(part) for part in [interpreter, *args])
     return f'{command} {shlex.quote(backup.as_posix())} "$@"'
 
+def _check_not_world_writable(path, label):
+    if path.exists() and not path.is_symlink():
+        mode = stat.S_IMODE(path.stat().st_mode)
+        if mode & stat.S_IWOTH:
+            raise ValueError(f'Refusing world-writable {label}: {path} (mode {oct(mode)})')
+
+
 def install(repo):
     repo = pathlib.Path(repo).resolve()
     if not repo.exists():
@@ -57,6 +65,11 @@ def install(repo):
     hook.parent.mkdir(parents=True, exist_ok=True)
     backup = hook.with_name('pre-push.before-worm-guard')
     scanner = common / 'font-worm-guard.py'
+    _check_not_world_writable(repo, 'repository directory')
+    _check_not_world_writable(hook.parent, 'hooks directory')
+    _check_not_world_writable(hook, 'pre-push hook')
+    _check_not_world_writable(backup, 'pre-push backup')
+    _check_not_world_writable(scanner, 'scanner copy')
     if hook.is_symlink():
         raise ValueError('Refusing to replace a symlinked pre-push hook')
     if hook.is_dir():
@@ -77,6 +90,7 @@ def install(repo):
         if backup.exists(): raise ValueError('Backup already exists; inspect it before installing')
         backup.write_text(previous, encoding='utf-8', newline='\n')
     shutil.copyfile(pathlib.Path(__file__).with_name('worm_guard.py'), scanner)
+    scanner.chmod(0o644)
     python = shlex.quote(pathlib.Path(sys.executable).as_posix())
     guard = shlex.quote(scanner.as_posix())
     text = f'''#!/bin/sh
@@ -92,7 +106,7 @@ worm_guard_previous_hook() {{
 printf '%s\\n' "$worm_guard_refs" | worm_guard_previous_hook "$@"
 '''
     hook.write_text(text, encoding='utf-8', newline='\n')
-    hook.chmod(hook.stat().st_mode | 0o111)
+    hook.chmod(0o755)
     print('Installed the pre-push upload guard.')
     print('Preserved the previous pre-push hook locally.')
     return hook

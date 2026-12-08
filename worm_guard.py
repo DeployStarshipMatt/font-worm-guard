@@ -4,6 +4,7 @@ import argparse
 from dataclasses import dataclass
 import pathlib
 import re
+import stat
 import struct
 import subprocess
 import sys
@@ -21,6 +22,61 @@ DEFAULT_MAX_REF_LINES = 1000
 
 class QuotaExceededError(ValueError):
     """Raised fail-closed when a repository scan exceeds configured resource limits."""
+
+
+class AccessDeniedError(ValueError):
+    """Raised fail-closed when a ref push or hook permission violates access policy."""
+
+
+def _normalize_ref_prefixes(values, label):
+    prefixes = []
+    for item in values or ():
+        if not isinstance(item, str) or not item.strip() or any(ch.isspace() for ch in item):
+            raise ValueError(f'{label} entries must be non-empty ref prefixes without whitespace')
+        if not item.startswith('refs/'):
+            raise ValueError(f'{label} must start with refs/: {item!r}')
+        prefixes.append(item)
+    return tuple(prefixes)
+
+
+def verify_safe_permissions(path, label):
+    """Reject symlinks or world-writable directories/files before trusting hook or repo state."""
+    p = pathlib.Path(path)
+    if p.is_symlink():
+        raise AccessDeniedError(f'Refusing symlinked {label}: {p}')
+    if not p.exists():
+        return
+    mode = stat.S_IMODE(p.stat().st_mode)
+    if mode & stat.S_IWOTH:
+        raise AccessDeniedError(f'Refusing world-writable {label}: {p} (mode {oct(mode)})')
+
+
+@dataclass(frozen=True)
+class AccessPolicy:
+    """Offline ref-prefix access control policy enforced before outgoing push scanning."""
+
+    allowed_ref_prefixes: tuple[str, ...] = ()
+    denied_ref_prefixes: tuple[str, ...] = ()
+
+    def __post_init__(self):
+        object.__setattr__(
+            self,
+            'allowed_ref_prefixes',
+            _normalize_ref_prefixes(self.allowed_ref_prefixes, 'allowed_ref_prefixes'),
+        )
+        object.__setattr__(
+            self,
+            'denied_ref_prefixes',
+            _normalize_ref_prefixes(self.denied_ref_prefixes, 'denied_ref_prefixes'),
+        )
+
+    def authorize_ref(self, ref_name):
+        for prefix in self.denied_ref_prefixes:
+            if ref_name == prefix or ref_name.startswith(prefix):
+                raise AccessDeniedError(f'Target ref denied by access policy: {ref_name}')
+        if self.allowed_ref_prefixes:
+            if not any(ref_name == prefix or ref_name.startswith(prefix) for prefix in self.allowed_ref_prefixes):
+                raise AccessDeniedError(f'Target ref outside allowed access prefixes: {ref_name}')
 
 
 def _require_positive_int(value, label):
@@ -159,8 +215,9 @@ def scan_commits(repo, commits, quota=None):
     if proc.returncode: raise ValueError('Git object reader failed')
     return findings, len(blobs)
 
-def outgoing(repo, lines, quota=None):
+def outgoing(repo, lines, quota=None, access_policy=None):
     limits = quota if quota is not None else ScanQuota()
+    policy = access_policy if access_policy is not None else AccessPolicy()
     commits = set()
     ref_count = 0
     for line in lines:
@@ -170,7 +227,9 @@ def outgoing(repo, lines, quota=None):
             raise QuotaExceededError(f'Pre-push ref quota exceeded ({ref_count} > {limits.max_ref_lines})')
         parts = line.split()
         if len(parts) != 4: raise ValueError('Malformed pre-push input')
-        _, local, _, remote = parts
+        local_ref, local, remote_ref, remote = parts
+        policy.authorize_ref(local_ref)
+        policy.authorize_ref(remote_ref)
         if not re.fullmatch('[0-9a-f]{40}|[0-9a-f]{64}', local) or not re.fullmatch('[0-9a-f]{40}|[0-9a-f]{64}', remote):
             raise ValueError('Invalid object ID in pre-push input')
         if set(local) == {'0'}: continue  # branch deletion uploads no objects
@@ -200,10 +259,22 @@ def main(argv=None):
     parser.add_argument('--max-blob-bytes', type=parse_positive_int, default=DEFAULT_MAX_BLOB_BYTES)
     parser.add_argument('--max-total-bytes', type=parse_positive_int, default=DEFAULT_MAX_TOTAL_BYTES)
     parser.add_argument('--max-ref-lines', type=parse_positive_int, default=DEFAULT_MAX_REF_LINES)
+    parser.add_argument('--allow-ref-prefix', action='append', default=[], help='Permitted ref prefix under refs/ (repeatable)')
+    parser.add_argument('--deny-ref-prefix', action='append', default=[], help='Denied ref prefix under refs/ (repeatable)')
+    parser.add_argument('--strict-permissions', action='store_true', help='Fail closed if hook/repo paths are world-writable')
     args = parser.parse_args(argv)
     if args.all_refs and (args.pre_push or args.base):
         parser.error('--all-refs cannot be combined with --pre-push or --base')
     try:
+        access_policy = AccessPolicy(
+            allowed_ref_prefixes=tuple(args.allow_ref_prefix),
+            denied_ref_prefixes=tuple(args.deny_ref_prefix),
+        )
+        if args.strict_permissions:
+            verify_safe_permissions(args.repo, 'repository directory')
+            hook_dir = pathlib.Path(git(args.repo, 'rev-parse', '--path-format=absolute', '--git-path', 'hooks').decode().strip())
+            verify_safe_permissions(hook_dir, 'Git hooks directory')
+            verify_safe_permissions(hook_dir / 'pre-push', 'pre-push hook')
         quota = ScanQuota(
             max_commits=args.max_commits,
             max_blobs=args.max_blobs,
@@ -212,7 +283,7 @@ def main(argv=None):
             max_ref_lines=args.max_ref_lines,
         )
         if args.pre_push:
-            commits = outgoing(args.repo, sys.stdin, quota=quota)
+            commits = outgoing(args.repo, sys.stdin, quota=quota, access_policy=access_policy)
         elif args.all_refs:
             refs = git(args.repo, 'for-each-ref', '--format=%(refname)', 'refs/heads', 'refs/remotes').decode().splitlines()
             if len(refs) > quota.max_ref_lines:
@@ -220,6 +291,8 @@ def main(argv=None):
             commits = {commit(args.repo, ref) for ref in refs}
             if not commits: raise ValueError('No branch tips to inspect')
         else:
+            if (access_policy.allowed_ref_prefixes or access_policy.denied_ref_prefixes) and args.ref.startswith('refs/'):
+                access_policy.authorize_ref(args.ref)
             tip = commit(args.repo, args.ref); commits = {tip}
             if args.base:
                 base = commit(args.repo, args.base)
