@@ -18,8 +18,8 @@
 
 ## 4. Offline Department Scorecards & Silence Alerts (`scorecard_monitor.py`)
 
-- Pass `--scorecard-ledger <path>` (and optional `--department <name>`) to `worm_guard.py` to record local pass/block/error counts in a tamper-validated JSON ledger without network telemetry.
-- Run `python3 scorecard_monitor.py --ledger <path> --expect-department <name> --max-silence-seconds 86400 --json` to evaluate department health (`0` = `GREEN`, `1` = silence or failure alert active, `2` = corrupt/missing/unsafe ledger).
+- Pass `--scorecard-ledger <path>` (and optional `--department <name>`) to `worm_guard.py` to record local pass (`0`), block (`1`), and fail-closed scanner error (`2`) outcomes in a schema- and permission-validated `0600` JSON ledger without network telemetry (written atomically; rejects duplicate/prototype JSON keys, symlinks, and world-writable paths, with no cryptographic tamper-evidence).
+- Run `python3 scorecard_monitor.py --ledger <path> --expect-department <name> --max-silence-seconds 86400 --json` to evaluate department health (`0` = `GREEN`, `1` = silence, consecutive failure, or scanner error alert active, `2` = corrupt/missing/unsafe ledger).
 
 ## 5. Offline End-to-End Walkthrough & Characterization Harness (`walkthrough_e2e.py`)
 

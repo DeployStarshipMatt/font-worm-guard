@@ -20,6 +20,7 @@ DEFAULT_MAX_SILENCE_SECONDS = 86400
 DEFAULT_MAX_CONSECUTIVE_FAILURES = 2
 DEFAULT_MAX_EVENTS = 5000
 UTC_ISO_RE = re.compile(r'\A[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\Z', re.ASCII)
+FORBIDDEN_JSON_KEYS = frozenset({'__proto__', 'constructor', 'prototype'})
 
 
 def utc_now() -> datetime:
@@ -49,15 +50,27 @@ def _require_non_negative_int(value: object, label: str) -> int:
 def _require_department(value: object, label: str = 'department') -> str:
     if not isinstance(value, str):
         raise ValueError(f'{label} must be a string')
+    if '\x00' in value or any(ord(ch) < 32 for ch in value):
+        raise ValueError(f'{label} must be a clean non-empty string (<=128 chars)')
     cleaned = value.strip()
-    if not cleaned or len(cleaned) > 128 or '\x00' in cleaned or any(ord(ch) < 32 for ch in cleaned):
+    if not cleaned or len(cleaned) > 128 or cleaned in FORBIDDEN_JSON_KEYS:
         raise ValueError(f'{label} must be a clean non-empty string (<=128 chars)')
     return cleaned
 
 
-def _reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+def _require_repo(value: object, label: str = 'repo') -> str:
+    if not isinstance(value, str):
+        raise ValueError(f'{label} must be a string')
+    if not value.strip() or len(value) > 4096 or '\x00' in value or any(ord(ch) < 32 for ch in value):
+        raise ValueError(f'{label} must be a clean non-empty string')
+    return value
+
+
+def _reject_unsafe_json_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
     obj: dict[str, object] = {}
     for key, val in pairs:
+        if key in FORBIDDEN_JSON_KEYS:
+            raise ValueError(f'Forbidden JSON key {key!r} rejected fail-closed')
         if key in obj:
             raise ValueError(f'Duplicate JSON key {key!r} rejected fail-closed')
         obj[key] = val
@@ -66,7 +79,7 @@ def _reject_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]
 
 def _load_json_strict(path: pathlib.Path) -> dict[str, object]:
     raw = path.read_text(encoding='utf-8')
-    parsed = json.loads(raw, object_pairs_hook=_reject_duplicate_keys)
+    parsed = json.loads(raw, object_pairs_hook=_reject_unsafe_json_keys)
     if not isinstance(parsed, dict):
         raise ValueError(f'Scorecard ledger root in {path} must be a JSON object')
     return parsed
@@ -90,10 +103,9 @@ class ScanEvent:
         object.__setattr__(self, 'commits', _require_non_negative_int(self.commits, 'commits'))
         object.__setattr__(self, 'blobs', _require_non_negative_int(self.blobs, 'blobs'))
         object.__setattr__(self, 'findings', _require_non_negative_int(self.findings, 'findings'))
-        if isinstance(self.exit_code, bool) or self.exit_code not in (0, 1, 2):
-            raise ValueError('exit_code must be 0, 1, or 2')
-        if not isinstance(self.repo, str) or '\x00' in self.repo:
-            raise ValueError('repo must be a valid string')
+        if isinstance(self.exit_code, bool) or not isinstance(self.exit_code, int) or self.exit_code not in (0, 1, 2):
+            raise ValueError('exit_code must be an integer 0, 1, or 2')
+        object.__setattr__(self, 'repo', _require_repo(self.repo))
 
     @property
     def status(self) -> str:
@@ -115,18 +127,26 @@ class ScanEvent:
     def from_dict(cls, data: object) -> 'ScanEvent':
         if not isinstance(data, dict):
             raise ValueError('Scan event entry must be a JSON object')
-        return cls(
+        repo_val = data['repo'] if 'repo' in data else '.'
+        event = cls(
             department=data.get('department'),  # type: ignore[arg-type]
             timestamp_utc=data.get('timestampUtc'),  # type: ignore[arg-type]
             commits=data.get('commits'),  # type: ignore[arg-type]
             blobs=data.get('blobs'),  # type: ignore[arg-type]
             findings=data.get('findings'),  # type: ignore[arg-type]
             exit_code=data.get('exitCode'),  # type: ignore[arg-type]
-            repo=str(data.get('repo', '.')),
+            repo=repo_val,  # type: ignore[arg-type]
         )
+        if 'status' in data and data['status'] != event.status:
+            raise ValueError(f'Scan event status {data["status"]!r} contradicts exitCode {event.exit_code}')
+        return event
 
 
-def _validate_ledger_path(ledger_path: pathlib.Path, *, strict_permissions: bool = True) -> pathlib.Path:
+def _validate_ledger_path(ledger_path: pathlib.Path | str, *, strict_permissions: bool = True) -> pathlib.Path:
+    if not isinstance(strict_permissions, bool):
+        raise ValueError('strict_permissions must be a boolean')
+    if not isinstance(ledger_path, (str, pathlib.Path)) or not str(ledger_path).strip() or '\x00' in str(ledger_path):
+        raise ValueError('Scorecard ledger path must be a non-empty valid path')
     p = pathlib.Path(ledger_path)
     if p.is_symlink():
         raise AccessDeniedError(f'Refusing symlinked scorecard ledger: {p}')
@@ -143,12 +163,14 @@ def load_scorecard_ledger(
     strict_permissions: bool = True,
 ) -> list[ScanEvent]:
     """Load and validate scan events from `ledger_path` fail-closed."""
-    p = _validate_ledger_path(pathlib.Path(ledger_path), strict_permissions=strict_permissions)
+    p = _validate_ledger_path(ledger_path, strict_permissions=strict_permissions)
     if not p.exists():
         raise FileNotFoundError(f'Scorecard ledger not found: {p}')
     payload = _load_json_strict(p)
     if payload.get('schemaVersion') != LEDGER_SCHEMA_VERSION:
         raise ValueError(f'Unsupported scorecard schemaVersion: {payload.get("schemaVersion")!r}')
+    if 'updatedAtUtc' in payload:
+        parse_utc_timestamp(payload['updatedAtUtc'], 'updatedAtUtc')  # type: ignore[arg-type]
     raw_events = payload.get('events')
     if not isinstance(raw_events, list):
         raise ValueError('Scorecard ledger "events" must be a JSON list')
@@ -163,9 +185,11 @@ def record_scan_event(
     strict_permissions: bool = True,
 ) -> pathlib.Path:
     """Atomically append a validated `ScanEvent` to `ledger_path` with bounded retention."""
+    if not isinstance(event, ScanEvent):
+        raise ValueError('event must be a ScanEvent instance')
     if isinstance(max_events, bool) or not isinstance(max_events, int) or max_events <= 0:
         raise ValueError('max_events must be a positive integer')
-    p = _validate_ledger_path(pathlib.Path(ledger_path), strict_permissions=strict_permissions)
+    p = _validate_ledger_path(ledger_path, strict_permissions=strict_permissions)
     p.parent.mkdir(parents=True, exist_ok=True)
     if strict_permissions:
         verify_safe_permissions(p.parent, 'scorecard ledger directory')
@@ -217,11 +241,15 @@ def build_department_scorecard(
     ):
         raise ValueError('max_consecutive_failures must be a positive integer')
 
+    if now_utc is not None and not isinstance(now_utc, datetime):
+        raise ValueError('now_utc must be a datetime instance')
     eval_now = now_utc.astimezone(timezone.utc) if now_utc is not None else utc_now()
     expected = [_require_department(dep, 'expected_departments') for dep in expected_departments]
 
     grouped: dict[str, list[tuple[datetime, ScanEvent]]] = {}
     for ev in events:
+        if not isinstance(ev, ScanEvent):
+            raise ValueError('events entries must be ScanEvent instances')
         dt = parse_utc_timestamp(ev.timestamp_utc)
         grouped.setdefault(ev.department, []).append((dt, ev))
 
@@ -351,7 +379,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        now_dt = parse_utc_timestamp(args.now_utc, '--now-utc') if args.now_utc else None
+        now_dt = parse_utc_timestamp(args.now_utc, '--now-utc') if args.now_utc is not None else None
         events = load_scorecard_ledger(args.ledger, strict_permissions=args.strict_permissions)
         report = build_department_scorecard(
             events,

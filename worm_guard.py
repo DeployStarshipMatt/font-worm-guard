@@ -112,11 +112,10 @@ class ScanQuota:
 
 
 def parse_positive_int(raw):
-    """Argparse type parser requiring a positive integer >= 1."""
-    try:
-        value = int(raw)
-    except ValueError as exc:
-        raise argparse.ArgumentTypeError(f'expected positive integer, got {raw!r}') from exc
+    """Argparse type parser requiring a positive ASCII integer >= 1."""
+    if not isinstance(raw, str) or not re.fullmatch(r'[0-9]+', raw, re.ASCII):
+        raise argparse.ArgumentTypeError(f'expected positive integer, got {raw!r}')
+    value = int(raw)
     if value <= 0:
         raise argparse.ArgumentTypeError(f'expected positive integer >= 1, got {raw!r}')
     return value
@@ -255,6 +254,28 @@ def outgoing(repo, lines, quota=None, access_policy=None):
                 raise QuotaExceededError(f'Commit scan quota exceeded ({len(commits)} > {limits.max_commits})')
     return commits
 
+def _record_scorecard_event(ledger_path, department, repo, commits, blobs, findings, exit_code):
+    import scorecard_monitor
+    if department is not None:
+        dept = department
+    else:
+        dept = pathlib.Path(repo).resolve().name or 'default'
+    event = scorecard_monitor.ScanEvent(
+        department=dept,
+        timestamp_utc=scorecard_monitor.format_utc(scorecard_monitor.utc_now()),
+        commits=commits,
+        blobs=blobs,
+        findings=findings,
+        exit_code=exit_code,
+        repo=str(repo),
+    )
+    scorecard_monitor.record_scan_event(
+        ledger_path,
+        event,
+        strict_permissions=True,
+    )
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--repo', default='.')
@@ -275,6 +296,9 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.all_refs and (args.pre_push or args.base):
         parser.error('--all-refs cannot be combined with --pre-push or --base')
+    commits_count = 0
+    blobs_count = 0
+    findings_count = 0
     try:
         access_policy = AccessPolicy(
             allowed_ref_prefixes=tuple(args.allow_ref_prefix),
@@ -323,32 +347,49 @@ def main(argv=None):
                     commits.add(sha)
                     if len(commits) > quota.max_commits:
                         raise QuotaExceededError(f'Commit scan quota exceeded ({len(commits)} > {quota.max_commits})')
+        commits_count = len(commits)
         findings, count = scan_commits(args.repo, commits, quota=quota)
+        blobs_count = count
+        findings_count = len(findings)
         for path, oid, rule in findings:
             print('BLOCK ' + repr(path) + ': ' + rule)
-        print(f'Worm guard: {len(commits)} commit(s), {count} unique blobs, {len(findings)} finding(s).')
+        print(f'Worm guard: {commits_count} commit(s), {blobs_count} unique blobs, {findings_count} finding(s).')
         rc = 1 if findings else 0
-        if args.scorecard_ledger:
-            import scorecard_monitor
-            dept = args.department or pathlib.Path(args.repo).resolve().name or 'default'
-            event = scorecard_monitor.ScanEvent(
-                department=dept,
-                timestamp_utc=scorecard_monitor.format_utc(scorecard_monitor.utc_now()),
-                commits=len(commits),
-                blobs=count,
-                findings=len(findings),
-                exit_code=rc,
-                repo=str(args.repo),
-            )
-            scorecard_monitor.record_scan_event(
-                args.scorecard_ledger,
-                event,
-                strict_permissions=True if args.strict_permissions else True,
-            )
-        return rc
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print('Worm guard could not complete; upload blocked (' + type(error).__name__ + ').', file=sys.stderr)
+        if args.scorecard_ledger is not None:
+            try:
+                _record_scorecard_event(
+                    args.scorecard_ledger,
+                    args.department,
+                    args.repo,
+                    commits_count,
+                    blobs_count,
+                    findings_count,
+                    2,
+                )
+            except (OSError, ValueError, ImportError) as rec_error:
+                print(
+                    'Worm guard could not record scorecard event (' + type(rec_error).__name__ + ').',
+                    file=sys.stderr,
+                )
         return 2
+
+    if args.scorecard_ledger is not None:
+        try:
+            _record_scorecard_event(
+                args.scorecard_ledger,
+                args.department,
+                args.repo,
+                commits_count,
+                blobs_count,
+                findings_count,
+                rc,
+            )
+        except (OSError, ValueError, ImportError) as rec_error:
+            print('Worm guard could not complete; upload blocked (' + type(rec_error).__name__ + ').', file=sys.stderr)
+            return 2
+    return rc
 
 if __name__ == '__main__':
     sys.exit(main())
