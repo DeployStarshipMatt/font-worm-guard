@@ -219,15 +219,17 @@ def _unquote_plus_offline(raw: str) -> str:
     return out.decode('utf-8', errors='replace')
 
 
-def _normalize_query_key(raw_key: str) -> str:
-    """Iteratively percent-decode and normalize a query parameter key."""
+def _normalize_query_key(raw_key: str, *, max_rounds: int = 16) -> str | None:
+    """Percent-decode a query key to a fixed point; return None fail-closed if ambiguous."""
     key = raw_key
-    for _ in range(4):
+    for _ in range(max_rounds):
         decoded = _unquote_plus_offline(key)
         if decoded == key:
-            break
+            return key.strip().lower()
         key = decoded
-    return key.strip().lower()
+    if _unquote_plus_offline(key) == key:
+        return key.strip().lower()
+    return None
 
 
 def validate_outbound_url(
@@ -274,7 +276,12 @@ def validate_outbound_url(
         return {'allowed': False, 'code': 'MISSING_HOST', 'reason': 'URL host cannot be empty'}
     if '?' in path_and_query:
         for pair in path_and_query.split('?', 1)[1].split('&'):
-            if pair and _normalize_query_key(pair.split('=', 1)[0]) in SECRET_QUERY_KEYS:
+            if not pair:
+                continue
+            norm_key = _normalize_query_key(pair.split('=', 1)[0])
+            if norm_key is None:
+                return {'allowed': False, 'code': 'AMBIGUOUS_QUERY_PARAM', 'reason': 'Over-encoded query parameter key rejected fail-closed'}
+            if norm_key in SECRET_QUERY_KEYS:
                 return {'allowed': False, 'code': 'SECRET_QUERY_PARAM', 'reason': 'Sensitive query parameter rejected'}
     if host in BLOCKED_HOSTNAMES or any(host.endswith(suf) for suf in BLOCKED_HOST_SUFFIXES):
         return {'allowed': False, 'code': 'BLOCKED_INTERNAL_HOST', 'reason': f'Internal hostname blocked: {host}'}

@@ -74,6 +74,7 @@ class SecretsAndIpDenylistTests(unittest.TestCase):
         for url in (
             'http://example.com/hook', 'https://' + 'user:pass' + '@example.com/hook', 'https://example.com/hook?api_key=abc',
             'https://example.com/hook?%61pi_key=abc', 'https://example.com/hook?api%5Fkey=abc', 'https://example.com/hook?%2574oken=abc',
+            'https://example.com/hook?%2525252561pi_key=abc', 'https://example.com/hook?%' + ('25' * 20) + '61pi_key=abc',
             'https://127.0.0.1/webhook', 'https://[::1]/webhook', 'https://[::ffff:169.254.169.254]/latest/meta-data/',
             'https://169.254.169.254/latest/meta-data/', 'https://10.0.0.1/internal', 'https://100.64.0.1/cgnat',
             'https://[fd00::1]/ula', 'https://2130706433/decimal-loopback', 'https://metadata.google.internal/computeMetadata',
