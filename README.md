@@ -61,7 +61,10 @@ recovery snapshot in `<git-common-dir>/font-worm-guard-backups/` (manageable via
 `--backup-dir`). To uninstall or recover, run `python install_worm_guard.py
 /path/to/project --restore --snapshot <id>` (see [rollback runbook](docs/ROLLBACK.md))
 or manually restore `pre-push.before-worm-guard` to `pre-push` in the effective
-hooks directory; do not overwrite later hook edits.
+hooks directory; do not overwrite later hook edits. Hook installs, backups,
+verifications, and restores also append SHA-256 hash-chained records to
+`<git-common-dir>/font-worm-guard-audit.jsonl` (or a custom `--audit-log`),
+preserved across rollbacks and verifiable with `python audit_trail.py verify`.
 
 ## What it detects
 
@@ -85,6 +88,7 @@ customer details, or third-party allegations are included.
 python -m unittest discover -s tests -v
 python walkthrough_e2e.py --dry-run
 python walkthrough_e2e.py --json
+python audit_trail.py verify --log /path/to/font-worm-guard-audit.jsonl --json
 ```
 
 Tests use inert byte fixtures and temporary local Git repositories. They verify
@@ -93,7 +97,12 @@ intermediate payloads cannot be hidden by a clean tip or unrelated remote, and
 that existing hook input is preserved. `walkthrough_e2e.py` also runs a
 self-contained offline walkthrough across all six rule families, quota and
 ref-access denials, hook backup/restore, and scorecard recovery (with `--dry-run`,
-`--output <path>`, and `--verify-report <path>`). They do not run malware.
+`--output <path>`, and `--verify-report <path>`). `audit_trail.py` provides an
+offline, append-only SHA-256 hash-chained decision and action audit trail
+(`verify`, `record`, `record-decision`, `list`, `export`) integrated with
+`worm_guard.py --audit-log`, `install_worm_guard.py`, and
+`scorecard_monitor.py --audit-log` (see [monitoring contract](docs/MONITORING.md)).
+They do not run malware.
 
 ## CI and enforcement boundaries
 

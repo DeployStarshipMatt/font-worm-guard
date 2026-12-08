@@ -2,6 +2,7 @@
 """Static, stdlib-only Git upload guard. Never imports or runs scanned files."""
 import argparse
 from dataclasses import dataclass
+import os
 import pathlib
 import re
 import stat
@@ -276,6 +277,53 @@ def _record_scorecard_event(ledger_path, department, repo, commits, blobs, findi
     )
 
 
+def _record_audit_outcome(
+    audit_log_path,
+    *,
+    actor,
+    repo,
+    mode,
+    commits,
+    blobs,
+    findings,
+    rules,
+    exit_code,
+    error=None,
+):
+    import audit_trail
+    if error is not None:
+        if isinstance(error, AccessDeniedError):
+            action, outcome = 'scan.access_denied', 'DENIED'
+        elif isinstance(error, QuotaExceededError):
+            action, outcome = 'scan.quota_exceeded', 'DENIED'
+        else:
+            action, outcome = 'scan.error', 'ERROR'
+        reason = f'{type(error).__name__}: {audit_trail.redact_sensitive_text(str(error))}'
+    elif exit_code == 0:
+        action, outcome = 'scan.completed', 'ALLOWED'
+        reason = f'Scan clean ({commits} commit(s), {blobs} unique blobs, 0 finding(s))'
+    else:
+        action, outcome = 'scan.blocked', 'BLOCKED'
+        reason = f'Scan blocked ({findings} finding(s) across {commits} commit(s))'
+    audit_trail.record_audit_event(
+        audit_log_path,
+        action=action,
+        outcome=outcome,
+        actor=actor,
+        resource=str(repo),
+        reason=reason,
+        details={
+            'mode': mode,
+            'commits': commits,
+            'blobs': blobs,
+            'findings': findings,
+            'exitCode': exit_code,
+            'rulesTriggered': sorted(set(rules)),
+        },
+        strict_permissions=True,
+    )
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--repo', default='.')
@@ -293,12 +341,17 @@ def main(argv=None):
     parser.add_argument('--strict-permissions', action='store_true', help='Fail closed if hook/repo paths are world-writable')
     parser.add_argument('--scorecard-ledger', help='Optional local JSON ledger path to record scan outcome metrics (offline, zero-telemetry)')
     parser.add_argument('--department', help='Department or repo label used when recording to --scorecard-ledger')
+    parser.add_argument('--audit-log', help='Optional local append-only SHA-256 JSONL audit trail path (or FONT_WORM_GUARD_AUDIT_LOG; offline, zero-telemetry)')
+    parser.add_argument('--actor', default='cli', help='Actor label recorded in --audit-log (default: cli)')
     args = parser.parse_args(argv)
     if args.all_refs and (args.pre_push or args.base):
         parser.error('--all-refs cannot be combined with --pre-push or --base')
+    audit_log_path = args.audit_log if args.audit_log is not None else (os.environ.get('FONT_WORM_GUARD_AUDIT_LOG') or None)
+    scan_mode = 'pre-push' if args.pre_push else ('all-refs' if args.all_refs else ('range' if args.base else 'ref'))
     commits_count = 0
     blobs_count = 0
     findings_count = 0
+    finding_rules = []
     try:
         access_policy = AccessPolicy(
             allowed_ref_prefixes=tuple(args.allow_ref_prefix),
@@ -351,6 +404,7 @@ def main(argv=None):
         findings, count = scan_commits(args.repo, commits, quota=quota)
         blobs_count = count
         findings_count = len(findings)
+        finding_rules = [rule for _, _, rule in findings]
         for path, oid, rule in findings:
             print('BLOCK ' + repr(path) + ': ' + rule)
         print(f'Worm guard: {commits_count} commit(s), {blobs_count} unique blobs, {findings_count} finding(s).')
@@ -373,6 +427,25 @@ def main(argv=None):
                     'Worm guard could not record scorecard event (' + type(rec_error).__name__ + ').',
                     file=sys.stderr,
                 )
+        if audit_log_path is not None:
+            try:
+                _record_audit_outcome(
+                    audit_log_path,
+                    actor=args.actor,
+                    repo=args.repo,
+                    mode=scan_mode,
+                    commits=commits_count,
+                    blobs=blobs_count,
+                    findings=findings_count,
+                    rules=finding_rules,
+                    exit_code=2,
+                    error=error,
+                )
+            except (OSError, ValueError, ImportError) as aud_error:
+                print(
+                    'Worm guard could not persist audit trail (' + type(aud_error).__name__ + ').',
+                    file=sys.stderr,
+                )
         return 2
 
     if args.scorecard_ledger is not None:
@@ -388,6 +461,41 @@ def main(argv=None):
             )
         except (OSError, ValueError, ImportError) as rec_error:
             print('Worm guard could not complete; upload blocked (' + type(rec_error).__name__ + ').', file=sys.stderr)
+            if audit_log_path is not None:
+                try:
+                    _record_audit_outcome(
+                        audit_log_path,
+                        actor=args.actor,
+                        repo=args.repo,
+                        mode=scan_mode,
+                        commits=commits_count,
+                        blobs=blobs_count,
+                        findings=findings_count,
+                        rules=finding_rules,
+                        exit_code=2,
+                        error=rec_error,
+                    )
+                except (OSError, ValueError, ImportError) as aud_error:
+                    print(
+                        'Worm guard could not persist audit trail (' + type(aud_error).__name__ + ').',
+                        file=sys.stderr,
+                    )
+            return 2
+    if audit_log_path is not None:
+        try:
+            _record_audit_outcome(
+                audit_log_path,
+                actor=args.actor,
+                repo=args.repo,
+                mode=scan_mode,
+                commits=commits_count,
+                blobs=blobs_count,
+                findings=findings_count,
+                rules=finding_rules,
+                exit_code=rc,
+            )
+        except (OSError, ValueError, ImportError) as aud_error:
+            print('Worm guard could not persist audit trail; upload blocked (' + type(aud_error).__name__ + ').', file=sys.stderr)
             return 2
     return rc
 

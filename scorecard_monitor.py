@@ -13,6 +13,7 @@ import re
 import sys
 import tempfile
 
+import audit_trail
 from worm_guard import AccessDeniedError, parse_positive_int, verify_safe_permissions
 
 LEDGER_SCHEMA_VERSION = '1.0'
@@ -374,6 +375,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--max-consecutive-failures', type=parse_positive_int, default=DEFAULT_MAX_CONSECUTIVE_FAILURES)
     parser.add_argument('--now-utc', help='Deterministic evaluation UTC timestamp YYYY-MM-DDTHH:MM:SSZ')
     parser.add_argument('--json', action='store_true', dest='emit_json', help='Emit machine-readable JSON scorecard')
+    parser.add_argument('--audit-log', help='Optional append-only SHA-256 JSONL audit trail path to link and record evaluations')
+    parser.add_argument('--actor', default='scorecard-monitor', help='Actor label recorded in --audit-log (default: scorecard-monitor)')
     parser.add_argument('--strict-permissions', action='store_true', default=True, help='Refuse symlinks and world-writable paths')
     parser.add_argument('--no-strict-permissions', action='store_false', dest='strict_permissions')
     args = parser.parse_args(argv)
@@ -388,8 +391,38 @@ def main(argv: list[str] | None = None) -> int:
             max_consecutive_failures=args.max_consecutive_failures,
             now_utc=now_dt,
         )
+        if args.audit_log is not None:
+            alert_codes = sorted({str(a['code']) for a in report['alerts']})  # type: ignore[index]
+            audit_ev = audit_trail.record_audit_event(
+                args.audit_log,
+                action='scorecard.evaluated',
+                outcome='ALLOWED' if report['alertCount'] == 0 else 'BLOCKED',
+                actor=args.actor,
+                resource=str(args.ledger),
+                reason=(
+                    f"Scorecard status={report['status']} departments={report['departmentCount']} "
+                    f"alerts={report['alertCount']}"
+                ),
+                details={
+                    'status': report['status'],
+                    'departmentCount': report['departmentCount'],
+                    'alertCount': report['alertCount'],
+                    'alertCodes': alert_codes,
+                },
+                timestamp_utc=args.now_utc,
+                strict_permissions=args.strict_permissions,
+            )
+            report['auditTrail'] = {
+                'status': 'VALID',
+                'eventId': audit_ev.event_id,
+                'sequence': audit_ev.sequence,
+                'headHash': audit_ev.entry_hash,
+            }
     except (OSError, ValueError, json.JSONDecodeError) as exc:
-        print(f'Scorecard monitor failed ({type(exc).__name__}): {exc}', file=sys.stderr)
+        print(
+            f'Scorecard monitor failed ({type(exc).__name__}): {audit_trail.redact_sensitive_text(str(exc))}',
+            file=sys.stderr,
+        )
         return 2
 
     if args.emit_json:

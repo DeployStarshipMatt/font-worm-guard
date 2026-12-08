@@ -19,9 +19,20 @@
 ## 4. Offline Department Scorecards & Silence Alerts (`scorecard_monitor.py`)
 
 - Pass `--scorecard-ledger <path>` (and optional `--department <name>`) to `worm_guard.py` to record local pass (`0`), block (`1`), and fail-closed scanner error (`2`) outcomes in a schema- and permission-validated `0600` JSON ledger without network telemetry (written atomically; rejects duplicate/prototype JSON keys, symlinks, and world-writable paths, with no cryptographic tamper-evidence).
-- Run `python3 scorecard_monitor.py --ledger <path> --expect-department <name> --max-silence-seconds 86400 --json` to evaluate department health (`0` = `GREEN`, `1` = silence, consecutive failure, or scanner error alert active, `2` = corrupt/missing/unsafe ledger).
+- Run `python3 scorecard_monitor.py --ledger <path> --expect-department <name> --max-silence-seconds 86400 --json` to evaluate department health (`0` = `GREEN`, `1` = silence, consecutive failure, or scanner error alert active, `2` = corrupt/missing/unsafe ledger). Pass `--audit-log <path>` to append each evaluation to the immutable audit trail and include a verified `auditTrail` head-hash link in the JSON scorecard.
 
 ## 5. Offline End-to-End Walkthrough & Characterization Harness (`walkthrough_e2e.py`)
 
 - Run `python3 walkthrough_e2e.py --dry-run` to validate scenario bounds and output path permissions without filesystem mutations, or `python3 walkthrough_e2e.py --output <path> --json` to run all isolated local Git scenarios and write a `0600` JSON report (`0` = `PASS`/`DRY_RUN`, `1` = scenario `FAIL`, `2` = invalid arguments, bound violation, or corrupt/unsafe report).
 - Verify saved reports fail-closed with `python3 walkthrough_e2e.py --verify-report <path>`.
+
+## 6. Immutable Decision & Action Audit Trail (`audit_trail.py`)
+
+- `audit_trail.py` maintains an offline, zero-telemetry, append-only `0600` JSON Lines (`.jsonl`) audit log where each record carries a monotonic sequence, strict UTC timestamp, redacted actor/resource/reason/details payload, `prevHash`, and canonical SHA-256 `entryHash` chained back to the genesis hash (`0` x 64).
+- **Production Wiring & Fail-Closed Semantics:**
+  - `worm_guard.py` accepts `--audit-log <path>` (or `FONT_WORM_GUARD_AUDIT_LOG`) and optional `--actor <label>`, emitting post-execution outcomes (`scan.completed`=`ALLOWED`, `scan.blocked`=`BLOCKED`, `scan.access_denied`/`scan.quota_exceeded`=`DENIED`, `scan.error`=`ERROR`) and failing closed with exit `2` if audit persistence or existing chain verification fails.
+  - `install_worm_guard.py` automatically appends tamper-evident records for every `install`, `--backup`, `--verify-backup`, and `--restore` action to `<git-common-dir>/font-worm-guard-audit.jsonl` (or custom `--audit-log <path>`), failing closed before mutating hooks if the chain is tampered or permissions are unsafe.
+  - `scorecard_monitor.py` accepts `--audit-log <path>` to record `scorecard.evaluated` outcomes and embed the verified `auditTrail` chain head into scorecard JSON output.
+- **CLI Verification & Decision Logging:**
+  - `python3 audit_trail.py verify --log <path> [--expect-head-hash <sha256>] [--min-entries <N>] --json` exits `0` (`VALID`), `1` (`INVALID` / tamper, sequence gap, duplicate or prototype JSON key, truncation, or checkpoint mismatch), or `2` (missing file, symlink/world-writable refusal, or invalid arguments).
+  - `python3 audit_trail.py record-decision --log <path> --decision-id <ID> --actor <actor> --rationale <text> [--outcome DECIDED|APPROVED|REJECTED]` appends an immutable governance decision; `list` and `export --output <path>` verify full chain integrity before outputting or writing a `0600` JSON snapshot.

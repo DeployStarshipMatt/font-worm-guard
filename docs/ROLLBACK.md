@@ -38,6 +38,13 @@ python install_worm_guard.py /path/to/target --restore --snapshot <snapshot_id>
 
 Restoring a `pre-install` snapshot captured before initial installation returns `pre-push` to its exact original contents and permissions (or removes `pre-push` if none existed), and removes `pre-push.before-worm-guard` and `<git-common-dir>/font-worm-guard.py`.
 
+Every `install`, `--backup`, `--verify-backup`, and `--restore` operation also appends a SHA-256 hash-chained audit record to `<git-common-dir>/font-worm-guard-audit.jsonl` (or a custom `--audit-log <path>`). This append-only trail is preserved across rollbacks and verified fail-closed before every append:
+
+```bash
+# Verify full hash-chain integrity of the repository audit trail
+python audit_trail.py verify --log /path/to/target/.git/font-worm-guard-audit.jsonl --json
+```
+
 ## 3. Manual Target Repository Pre-Push Hook Rollback / Uninstall
 
 If an installed pre-push guard needs to be reverted manually in a target repository:

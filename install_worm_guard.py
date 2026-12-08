@@ -13,6 +13,8 @@ import stat
 import subprocess
 import sys
 
+import audit_trail
+
 MARK = '# FONT_WORM_GUARD_V1'
 POSIX_SHELLS = {'sh', 'dash', 'ash'}
 BACKUP_STORE_NAME = 'font-worm-guard-backups'
@@ -368,7 +370,21 @@ def verify_backup(repo, snapshot_id=None, backup_dir=None):
     return manifest
 
 
-def create_backup(repo, backup_dir=None, max_backups=DEFAULT_MAX_BACKUPS, reason='manual'):
+def _record_installer_audit(common, *, audit_log, action, outcome, actor, repo_path, reason, details=None):
+    target = audit_log if audit_log is not None else audit_trail.default_repo_audit_log(common)
+    return audit_trail.record_audit_event(
+        target,
+        action=action,
+        outcome=outcome,
+        actor=actor,
+        resource=str(repo_path),
+        reason=reason,
+        details=details,
+        strict_permissions=True,
+    )
+
+
+def create_backup(repo, backup_dir=None, max_backups=DEFAULT_MAX_BACKUPS, reason='manual', audit_log=None, actor='installer'):
     """Create a SHA-256 verified hook/scanner recovery snapshot, pruning old ones only after verification."""
     _require_positive_int(max_backups, 'max_backups')
     if not isinstance(reason, str) or not reason.strip() or len(reason.strip()) > 64:
@@ -443,6 +459,16 @@ def create_backup(repo, backup_dir=None, max_backups=DEFAULT_MAX_BACKUPS, reason
         raise
 
     pruned = _prune_old_backups(store, max_backups=max_backups, keep_id=snapshot_id)
+    _record_installer_audit(
+        common,
+        audit_log=audit_log,
+        action='backup.create',
+        outcome='ALLOWED',
+        actor=actor,
+        repo_path=repo_path,
+        reason=f'Created verified snapshot {snapshot_id} ({clean_reason})',
+        details={'snapshotId': snapshot_id, 'reason': clean_reason, 'prunedCount': len(pruned)},
+    )
     result = dict(verified)
     result['snapshotPath'] = str(snap_dir)
     result['pruned'] = pruned
@@ -475,7 +501,7 @@ def list_backups(repo, backup_dir=None):
     return items
 
 
-def restore_backup(repo, snapshot_id=None, backup_dir=None):
+def restore_backup(repo, snapshot_id=None, backup_dir=None, audit_log=None, actor='installer'):
     """Verify a recovery snapshot and transactionally restore hook and scanner state."""
     repo_path, common, hook, backup, scanner = _resolve_repo_paths(repo, create_hooks_dir=True)
     store = _resolve_backup_store(common, backup_dir=backup_dir, create=False)
@@ -525,11 +551,21 @@ def restore_backup(repo, snapshot_id=None, backup_dir=None):
             elif target.exists():
                 target.unlink()
         raise
+    _record_installer_audit(
+        common,
+        audit_log=audit_log,
+        action='backup.restore',
+        outcome='ALLOWED',
+        actor=actor,
+        repo_path=repo_path,
+        reason=f'Restored verified snapshot {sid}',
+        details={'snapshotId': sid},
+    )
     return manifest
 
 
-def install(repo, backup_dir=None, max_backups=DEFAULT_MAX_BACKUPS):
-    repo_path, _, hook, backup, scanner = _resolve_repo_paths(repo, create_hooks_dir=True)
+def install(repo, backup_dir=None, max_backups=DEFAULT_MAX_BACKUPS, audit_log=None, actor='installer'):
+    repo_path, common, hook, backup, scanner = _resolve_repo_paths(repo, create_hooks_dir=True)
     previous = hook.read_text(encoding='utf-8') if hook.exists() else ''
     already_installed = MARK in previous
     if already_installed:
@@ -539,7 +575,14 @@ def install(repo, backup_dir=None, max_backups=DEFAULT_MAX_BACKUPS):
     else:
         if backup.exists():
             raise ValueError('Backup already exists; inspect it before installing')
-    create_backup(repo_path, backup_dir=backup_dir, max_backups=max_backups, reason='pre-install')
+    pre_snap = create_backup(
+        repo_path,
+        backup_dir=backup_dir,
+        max_backups=max_backups,
+        reason='pre-install',
+        audit_log=audit_log,
+        actor=actor,
+    )
     if not already_installed:
         backup.write_text(previous, encoding='utf-8', newline='\n')
     shutil.copyfile(pathlib.Path(__file__).with_name('worm_guard.py'), scanner)
@@ -560,6 +603,16 @@ printf '%s\\n' "$worm_guard_refs" | worm_guard_previous_hook "$@"
 '''
     hook.write_text(text, encoding='utf-8', newline='\n')
     hook.chmod(0o755)
+    _record_installer_audit(
+        common,
+        audit_log=audit_log,
+        action='hook.install',
+        outcome='ALLOWED',
+        actor=actor,
+        repo_path=repo_path,
+        reason='Installed pre-push upload guard',
+        details={'alreadyInstalled': already_installed, 'snapshotId': pre_snap['snapshotId']},
+    )
     print('Installed the pre-push upload guard.')
     print('Preserved the previous pre-push hook locally.')
     return hook
@@ -581,12 +634,27 @@ def main(argv=None):
         default=DEFAULT_MAX_BACKUPS,
         help=f'Maximum verified snapshots to retain (default: {DEFAULT_MAX_BACKUPS})',
     )
+    parser.add_argument('--audit-log', help='Optional custom append-only JSONL audit trail path (default: <git-common-dir>/font-worm-guard-audit.jsonl)')
+    parser.add_argument('--actor', default='installer', help='Actor label recorded in the audit trail (default: installer)')
     args = parser.parse_args(argv)
     if args.snapshot is not None and not (args.verify_backup or args.restore):
         parser.error('--snapshot requires --verify-backup or --restore')
+    action_name = (
+        'backup.create' if args.backup else
+        'backup.list' if args.list_backups else
+        'backup.verify' if args.verify_backup else
+        'backup.restore' if args.restore else
+        'hook.install'
+    )
     try:
         if args.backup:
-            result = create_backup(args.repo, backup_dir=args.backup_dir, max_backups=args.max_backups)
+            result = create_backup(
+                args.repo,
+                backup_dir=args.backup_dir,
+                max_backups=args.max_backups,
+                audit_log=args.audit_log,
+                actor=args.actor,
+            )
             print(f'Created verified backup snapshot: {result["snapshotId"]}')
             return 0
         if args.list_backups:
@@ -600,24 +668,88 @@ def main(argv=None):
             return 0
         if args.verify_backup:
             manifest = verify_backup(args.repo, snapshot_id=args.snapshot, backup_dir=args.backup_dir)
+            repo_path, common, _, _, _ = _resolve_repo_paths(args.repo)
+            _record_installer_audit(
+                common,
+                audit_log=args.audit_log,
+                action='backup.verify',
+                outcome='ALLOWED',
+                actor=args.actor,
+                repo_path=repo_path,
+                reason=f'Verified backup snapshot {manifest["snapshotId"]}',
+                details={'snapshotId': manifest['snapshotId']},
+            )
             print(f'Verified backup snapshot: {manifest["snapshotId"]}')
             return 0
         if args.restore:
-            manifest = restore_backup(args.repo, snapshot_id=args.snapshot, backup_dir=args.backup_dir)
+            manifest = restore_backup(
+                args.repo,
+                snapshot_id=args.snapshot,
+                backup_dir=args.backup_dir,
+                audit_log=args.audit_log,
+                actor=args.actor,
+            )
             print(f'Restored verified backup snapshot: {manifest["snapshotId"]}')
             return 0
-        install(args.repo, backup_dir=args.backup_dir, max_backups=args.max_backups)
+        install(
+            args.repo,
+            backup_dir=args.backup_dir,
+            max_backups=args.max_backups,
+            audit_log=args.audit_log,
+            actor=args.actor,
+        )
         return 0
     except ValueError as error:
-        print(f'Worm guard install refused: {error}.', file=sys.stderr)
+        redacted = audit_trail.redact_sensitive_text(str(error))
+        if args.audit_log is not None and not isinstance(error, (audit_trail.AuditIntegrityError, audit_trail.AuditPermissionError)):
+            try:
+                audit_trail.record_audit_event(
+                    args.audit_log,
+                    action=action_name,
+                    outcome='DENIED',
+                    actor=args.actor,
+                    resource=str(args.repo),
+                    reason=f'{type(error).__name__}: {redacted}',
+                    strict_permissions=True,
+                )
+            except (OSError, ValueError) as aud_error:
+                print(f'Worm guard audit trail failed ({type(aud_error).__name__}).', file=sys.stderr)
+        print(f'Worm guard install refused: {redacted}.', file=sys.stderr)
         return 2
     except subprocess.CalledProcessError as error:
-        detail = (error.stderr or '').strip()
+        detail = audit_trail.redact_sensitive_text((error.stderr or '').strip())
         suffix = f': {detail}' if detail else ''
+        if args.audit_log is not None:
+            try:
+                audit_trail.record_audit_event(
+                    args.audit_log,
+                    action=action_name,
+                    outcome='ERROR',
+                    actor=args.actor,
+                    resource=str(args.repo),
+                    reason=f'CalledProcessError{suffix}',
+                    strict_permissions=True,
+                )
+            except (OSError, ValueError) as aud_error:
+                print(f'Worm guard audit trail failed ({type(aud_error).__name__}).', file=sys.stderr)
         print(f'Worm guard install failed: target is not a valid Git repository{suffix}', file=sys.stderr)
         return 2
     except OSError as error:
-        print(f'Worm guard install failed ({type(error).__name__}): {error}', file=sys.stderr)
+        redacted = audit_trail.redact_sensitive_text(str(error))
+        if args.audit_log is not None:
+            try:
+                audit_trail.record_audit_event(
+                    args.audit_log,
+                    action=action_name,
+                    outcome='ERROR',
+                    actor=args.actor,
+                    resource=str(args.repo),
+                    reason=f'{type(error).__name__}: {redacted}',
+                    strict_permissions=True,
+                )
+            except (OSError, ValueError) as aud_error:
+                print(f'Worm guard audit trail failed ({type(aud_error).__name__}).', file=sys.stderr)
+        print(f'Worm guard install failed ({type(error).__name__}): {redacted}', file=sys.stderr)
         return 2
 
 
