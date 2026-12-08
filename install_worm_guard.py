@@ -525,12 +525,8 @@ def restore_backup(repo, snapshot_id=None, backup_dir=None, audit_log=None, acto
         else:
             planned.append((name, target, None, None, None))
 
-    prior_state = {}
-    for _, target, _, _, _ in planned:
-        if target.exists():
-            prior_state[target] = (True, target.read_bytes(), target.stat().st_mode & 0o777)
-        else:
-            prior_state[target] = (False, None, None)
+    targets = [target for _, target, _, _, _ in planned]
+    prior_state = _snapshot_files(targets)
 
     applied = []
     try:
@@ -543,25 +539,41 @@ def restore_backup(repo, snapshot_id=None, backup_dir=None, audit_log=None, acto
                     raise ValueError(f'Post-restore digest verification failed for {name}')
             elif target.exists():
                 target.unlink()
+        _record_installer_audit(
+            common,
+            audit_log=audit_log,
+            action='backup.restore',
+            outcome='ALLOWED',
+            actor=actor,
+            repo_path=repo_path,
+            reason=f'Restored verified snapshot {sid}',
+            details={'snapshotId': sid},
+        )
     except Exception:
-        for target in reversed(applied):
-            existed, old_bytes, old_mode = prior_state[target]
-            if existed:
-                _atomic_write_bytes(target, old_bytes, old_mode)
-            elif target.exists():
-                target.unlink()
+        _rollback_files(applied, prior_state)
         raise
-    _record_installer_audit(
-        common,
-        audit_log=audit_log,
-        action='backup.restore',
-        outcome='ALLOWED',
-        actor=actor,
-        repo_path=repo_path,
-        reason=f'Restored verified snapshot {sid}',
-        details={'snapshotId': sid},
-    )
     return manifest
+
+
+def _snapshot_files(targets):
+    """Capture pre-mutation bytes and permissions so failed mutations can roll back atomically."""
+    prior_state = {}
+    for target in targets:
+        if target.exists():
+            prior_state[target] = (True, target.read_bytes(), target.stat().st_mode & 0o777)
+        else:
+            prior_state[target] = (False, None, None)
+    return prior_state
+
+
+def _rollback_files(targets, prior_state):
+    """Restore previously snapshotted files or remove newly created files on failure."""
+    for target in reversed(targets):
+        existed, old_bytes, old_mode = prior_state[target]
+        if existed:
+            _atomic_write_bytes(target, old_bytes, old_mode)
+        elif target.exists():
+            target.unlink()
 
 
 def install(repo, backup_dir=None, max_backups=DEFAULT_MAX_BACKUPS, audit_log=None, actor='installer'):
@@ -583,10 +595,7 @@ def install(repo, backup_dir=None, max_backups=DEFAULT_MAX_BACKUPS, audit_log=No
         audit_log=audit_log,
         actor=actor,
     )
-    if not already_installed:
-        backup.write_text(previous, encoding='utf-8', newline='\n')
-    shutil.copyfile(pathlib.Path(__file__).with_name('worm_guard.py'), scanner)
-    scanner.chmod(0o644)
+    scanner_bytes = pathlib.Path(__file__).with_name('worm_guard.py').read_bytes()
     python = shlex.quote(pathlib.Path(sys.executable).as_posix())
     guard = shlex.quote(scanner.as_posix())
     text = f'''#!/bin/sh
@@ -601,18 +610,30 @@ worm_guard_previous_hook() {{
 }}
 printf '%s\\n' "$worm_guard_refs" | worm_guard_previous_hook "$@"
 '''
-    hook.write_text(text, encoding='utf-8', newline='\n')
-    hook.chmod(0o755)
-    _record_installer_audit(
-        common,
-        audit_log=audit_log,
-        action='hook.install',
-        outcome='ALLOWED',
-        actor=actor,
-        repo_path=repo_path,
-        reason='Installed pre-push upload guard',
-        details={'alreadyInstalled': already_installed, 'snapshotId': pre_snap['snapshotId']},
-    )
+    targets = ([] if already_installed else [backup]) + [scanner, hook]
+    prior_state = _snapshot_files(targets)
+    applied = []
+    try:
+        if not already_installed:
+            applied.append(backup)
+            _atomic_write_bytes(backup, previous.replace('\r\n', '\n').encode('utf-8'), 0o644)
+        applied.append(scanner)
+        _atomic_write_bytes(scanner, scanner_bytes, 0o644)
+        applied.append(hook)
+        _atomic_write_bytes(hook, text.replace('\r\n', '\n').encode('utf-8'), 0o755)
+        _record_installer_audit(
+            common,
+            audit_log=audit_log,
+            action='hook.install',
+            outcome='ALLOWED',
+            actor=actor,
+            repo_path=repo_path,
+            reason='Installed pre-push upload guard',
+            details={'alreadyInstalled': already_installed, 'snapshotId': pre_snap['snapshotId']},
+        )
+    except Exception:
+        _rollback_files(applied, prior_state)
+        raise
     print('Installed the pre-push upload guard.')
     print('Preserved the previous pre-push hook locally.')
     return hook

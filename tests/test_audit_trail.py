@@ -459,6 +459,76 @@ class TestProductionCallerAuditIntegration(unittest.TestCase):
             self.assertEqual(refused_events[0].outcome, 'DENIED')
             self.assertNotIn(fake_tok, refused_events[0].reason)
 
+    def test_install_and_restore_roll_back_hook_and_scanner_when_audit_append_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = pathlib.Path(td)
+            repo = root / 'repo'
+            repo.mkdir()
+            _init_repo(repo)
+            _, _, hook_path, backup_path, scanner_path = installer._resolve_repo_paths(repo)
+
+            # Case 1: Fresh install — backup.create succeeds, hook.install audit fails -> zero hook/scanner/backup left behind.
+            real_record = audit_trail.record_audit_event
+            calls = []
+
+            def fail_on_hook_install(*args, **kwargs):
+                calls.append(kwargs.get('action'))
+                if kwargs.get('action') == 'hook.install':
+                    raise audit_trail.AuditPermissionError('Simulated read-only audit sink')
+                return real_record(*args, **kwargs)
+
+            with mock.patch.object(audit_trail, 'record_audit_event', side_effect=fail_on_hook_install):
+                rc_fail, _, err_fail = _invoke(installer.main, [str(repo)])
+            self.assertEqual(rc_fail, 2)
+            self.assertIn('Simulated read-only audit sink', err_fail)
+            self.assertEqual(calls, ['backup.create', 'hook.install'])
+            self.assertFalse(hook_path.exists())
+            self.assertFalse(backup_path.exists())
+            self.assertFalse(scanner_path.exists())
+
+            # Case 2: Upgrade/reinstall over an existing guard installation preserves exact bytes and permissions on failure.
+            installer.install(repo)
+            orig_hook = hook_path.read_bytes()
+            orig_backup = backup_path.read_bytes()
+            orig_scanner = scanner_path.read_bytes()
+            orig_hook_mode = hook_path.stat().st_mode & 0o777
+            orig_scanner_mode = scanner_path.stat().st_mode & 0o777
+            custom_hook = orig_hook + b'# custom-sentinel\n'
+            hook_path.write_bytes(custom_hook)
+            scanner_path.write_bytes(b'# outdated-scanner\n')
+            scanner_path.chmod(0o600)
+
+            with mock.patch.object(audit_trail, 'record_audit_event', side_effect=fail_on_hook_install):
+                with self.assertRaises(audit_trail.AuditPermissionError):
+                    installer.install(repo)
+
+            self.assertEqual(hook_path.read_bytes(), custom_hook)
+            self.assertEqual(hook_path.stat().st_mode & 0o777, orig_hook_mode)
+            self.assertEqual(backup_path.read_bytes(), orig_backup)
+            self.assertEqual(scanner_path.read_bytes(), b'# outdated-scanner\n')
+            self.assertEqual(scanner_path.stat().st_mode & 0o777, 0o600)
+
+            # Take a verified snapshot of the good install, then mutate hook & fail restore_backup on audit write.
+            hook_path.write_bytes(orig_hook)
+            scanner_path.write_bytes(orig_scanner)
+            scanner_path.chmod(orig_scanner_mode)
+            known_good = installer.create_backup(repo, reason='known-good')
+            hook_path.write_bytes(custom_hook)
+
+            def fail_on_restore_audit(*args, **kwargs):
+                if kwargs.get('action') == 'backup.restore':
+                    raise OSError('Simulated disk full on restore audit')
+                return real_record(*args, **kwargs)
+
+            with mock.patch.object(audit_trail, 'record_audit_event', side_effect=fail_on_restore_audit):
+                with self.assertRaises(OSError):
+                    installer.restore_backup(repo, snapshot_id=known_good['snapshotId'])
+            self.assertEqual(hook_path.read_bytes(), custom_hook)
+
+            installer.restore_backup(repo, snapshot_id=known_good['snapshotId'])
+            self.assertEqual(hook_path.read_bytes(), orig_hook)
+            self.assertEqual(scanner_path.read_bytes(), orig_scanner)
+
     def test_scorecard_monitor_links_and_verifies_immutable_audit_trail(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
