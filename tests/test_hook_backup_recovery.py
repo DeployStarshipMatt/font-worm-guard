@@ -330,6 +330,55 @@ class HookBackupRecoveryTests(unittest.TestCase):
                     installer.main([str(repo), '--snapshot', 'snap-20261208T184000Z-0001'])
             self.assertEqual(ctx.exception.code, 2)
 
+    def test_verify_backup_rejects_duplicate_json_keys(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp) / 'repo'
+            repo.mkdir()
+            _init_repo(repo)
+            bdir = pathlib.Path(tmp) / 'backups'
+            installer.install(repo, backup_dir=bdir)
+            snap = installer.create_backup(repo, backup_dir=bdir, reason='dup-key-test')
+            sid = snap['snapshotId']
+            manifest_path = bdir / sid / 'manifest.json'
+            raw = manifest_path.read_text(encoding='utf-8')
+            dup = raw.replace('"reason": "dup-key-test"', '"reason": "a", "reason": "dup-key-test"', 1)
+            if dup == raw:
+                dup = raw.replace('"reason":"dup-key-test"', '"reason":"a","reason":"dup-key-test"', 1)
+            manifest_path.write_text(dup, encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, 'Duplicate JSON key'):
+                installer.verify_backup(repo, snapshot_id=sid, backup_dir=bdir)
+
+    def test_restore_backup_is_transactional_on_mid_restore_write_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp) / 'repo'
+            repo.mkdir()
+            _init_repo(repo)
+            installer.install(repo)
+            snap = installer.create_backup(repo, reason='tx-test')
+            sid = snap['snapshotId']
+            hook = repo / '.git' / 'hooks' / 'pre-push'
+            scanner = repo / '.git' / 'hooks' / 'font-worm-guard.py'
+            hook.write_text('#!/bin/sh\necho mutated-hook\n', encoding='utf-8')
+            scanner.write_text('# mutated-scanner\n', encoding='utf-8')
+            mutated_hook = hook.read_bytes()
+            mutated_scanner = scanner.read_bytes()
+
+            real_write = installer._atomic_write_bytes
+            calls = {'n': 0}
+
+            def fail_on_second(path, data, mode):
+                calls['n'] += 1
+                if calls['n'] == 2:
+                    raise OSError('injected write failure')
+                return real_write(path, data, mode)
+
+            with mock.patch.object(installer, '_atomic_write_bytes', side_effect=fail_on_second):
+                with self.assertRaisesRegex(OSError, 'injected write failure'):
+                    installer.restore_backup(repo, snapshot_id=sid)
+
+            self.assertEqual(hook.read_bytes(), mutated_hook)
+            self.assertEqual(scanner.read_bytes(), mutated_scanner)
+
 
 if __name__ == '__main__':
     unittest.main()

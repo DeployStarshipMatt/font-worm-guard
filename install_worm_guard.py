@@ -260,6 +260,15 @@ def _prune_old_backups(store, max_backups, keep_id):
     return pruned
 
 
+def _reject_duplicate_json_keys(pairs):
+    obj = {}
+    for key, val in pairs:
+        if key in obj:
+            raise ValueError(f'Duplicate JSON key in backup manifest: {key!r}')
+        obj[key] = val
+    return obj
+
+
 def verify_backup(repo, snapshot_id=None, backup_dir=None):
     """Verify snapshot manifest schema, containment, permissions, and SHA-256 digests."""
     _, common, _, _, _ = _resolve_repo_paths(repo)
@@ -286,7 +295,10 @@ def verify_backup(repo, snapshot_id=None, backup_dir=None):
     if not manifest_path.is_file():
         raise ValueError(f'Backup manifest is not a regular file: {sid}')
     try:
-        manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+        manifest = json.loads(
+            manifest_path.read_text(encoding='utf-8'),
+            object_pairs_hook=_reject_duplicate_json_keys,
+        )
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError(f'Corrupted backup manifest for snapshot {sid}') from exc
 
@@ -464,7 +476,7 @@ def list_backups(repo, backup_dir=None):
 
 
 def restore_backup(repo, snapshot_id=None, backup_dir=None):
-    """Verify a recovery snapshot and atomically restore hook and scanner state."""
+    """Verify a recovery snapshot and transactionally restore hook and scanner state."""
     repo_path, common, hook, backup, scanner = _resolve_repo_paths(repo, create_hooks_dir=True)
     store = _resolve_backup_store(common, backup_dir=backup_dir, create=False)
     manifest = verify_backup(repo_path, snapshot_id=snapshot_id, backup_dir=store)
@@ -475,6 +487,7 @@ def restore_backup(repo, snapshot_id=None, backup_dir=None):
         'pre-push.before-worm-guard': backup,
         'font-worm-guard.py': scanner,
     }
+    planned = []
     for name, bak_name in BACKUP_ARTIFACTS:
         entry = manifest['artifacts'][name]
         target = live_targets[name]
@@ -482,13 +495,36 @@ def restore_backup(repo, snapshot_id=None, backup_dir=None):
             raw = (snap_dir / bak_name).read_bytes()
             if hashlib.sha256(raw).hexdigest() != entry['sha256']:
                 raise ValueError(f'SHA-256 verification failed during restore for {name}')
-            _atomic_write_bytes(target, raw, entry['mode'])
-            restored_sha = hashlib.sha256(target.read_bytes()).hexdigest()
-            if restored_sha != entry['sha256']:
-                raise ValueError(f'Post-restore digest verification failed for {name}')
+            planned.append((name, target, raw, entry['mode'], entry['sha256']))
         else:
-            if target.exists():
+            planned.append((name, target, None, None, None))
+
+    prior_state = {}
+    for _, target, _, _, _ in planned:
+        if target.exists():
+            prior_state[target] = (True, target.read_bytes(), target.stat().st_mode & 0o777)
+        else:
+            prior_state[target] = (False, None, None)
+
+    applied = []
+    try:
+        for name, target, raw, mode, expected_sha in planned:
+            applied.append(target)
+            if raw is not None:
+                _atomic_write_bytes(target, raw, mode)
+                restored_sha = hashlib.sha256(target.read_bytes()).hexdigest()
+                if restored_sha != expected_sha:
+                    raise ValueError(f'Post-restore digest verification failed for {name}')
+            elif target.exists():
                 target.unlink()
+    except Exception:
+        for target in reversed(applied):
+            existed, old_bytes, old_mode = prior_state[target]
+            if existed:
+                _atomic_write_bytes(target, old_bytes, old_mode)
+            elif target.exists():
+                target.unlink()
+        raise
     return manifest
 
 
