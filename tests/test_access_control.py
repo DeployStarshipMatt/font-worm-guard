@@ -109,5 +109,35 @@ class AccessControlTests(unittest.TestCase):
                 hooks_dir.chmod(old_mode)
 
 
+    def test_refuses_hooks_under_symlinked_parent_directory(self):
+        if os.name != 'posix':
+            return
+        with tempfile.TemporaryDirectory() as tmp:
+            base = pathlib.Path(tmp)
+            repo = base / 'repo'
+            repo.mkdir()
+            _init_repo(repo)
+            _commit_file(repo)
+
+            real_parent = base / 'real-hooks-parent'
+            (real_parent / 'hooks').mkdir(parents=True)
+            linked_parent = base / 'linked-hooks-parent'
+            try:
+                linked_parent.symlink_to(real_parent, target_is_directory=True)
+            except OSError:
+                self.skipTest('symlinks not supported in environment')
+
+            redirected_hooks = linked_parent / 'hooks'
+            _git(repo, 'config', 'core.hooksPath', str(redirected_hooks))
+
+            with self.assertRaises(ValueError):
+                installer.install(repo)
+
+            stderr = io.StringIO()
+            with mock.patch('sys.stderr', stderr):
+                rc = guard.main(['--repo', str(repo), '--ref', 'HEAD', '--strict-permissions'])
+            self.assertEqual(rc, 2)
+            self.assertIn('AccessDeniedError', stderr.getvalue())
+
 if __name__ == '__main__':
     unittest.main()

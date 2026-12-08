@@ -39,11 +39,19 @@ def _normalize_ref_prefixes(values, label):
     return tuple(prefixes)
 
 
+_OS_ROOT_SYMLINKS = {pathlib.Path('/var'), pathlib.Path('/tmp'), pathlib.Path('/etc')}
+
+
 def verify_safe_permissions(path, label):
-    """Reject symlinks or world-writable directories/files before trusting hook or repo state."""
+    """Reject symlinks (including parent components) or world-writable paths before trusting hook/repo state."""
     p = pathlib.Path(path)
     if p.is_symlink():
         raise AccessDeniedError(f'Refusing symlinked {label}: {p}')
+    cur = p.parent
+    while cur != cur.parent:
+        if cur.is_symlink() and cur not in _OS_ROOT_SYMLINKS:
+            raise AccessDeniedError(f'Refusing {label} under symlinked parent directory: {cur}')
+        cur = cur.parent
     if not p.exists():
         return
     mode = stat.S_IMODE(p.stat().st_mode)
@@ -272,6 +280,19 @@ def main(argv=None):
         )
         if args.strict_permissions:
             verify_safe_permissions(args.repo, 'repository directory')
+            common_dir = pathlib.Path(git(args.repo, 'rev-parse', '--path-format=absolute', '--git-common-dir').decode().strip())
+            verify_safe_permissions(common_dir, 'Git common directory')
+            verify_safe_permissions(common_dir / 'font-worm-guard.py', 'scanner copy')
+            raw_hooks = subprocess.run(
+                ['git', '-C', str(args.repo), 'config', '--get', 'core.hooksPath'],
+                text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            if raw_hooks.returncode == 0 and raw_hooks.stdout.strip():
+                raw_hp = pathlib.Path(raw_hooks.stdout.strip())
+                if not raw_hp.is_absolute():
+                    raw_hp = pathlib.Path(args.repo) / raw_hp
+                verify_safe_permissions(raw_hp, 'configured core.hooksPath directory')
+                verify_safe_permissions(raw_hp / 'pre-push', 'configured pre-push hook')
             hook_dir = pathlib.Path(git(args.repo, 'rev-parse', '--path-format=absolute', '--git-path', 'hooks').decode().strip())
             verify_safe_permissions(hook_dir, 'Git hooks directory')
             verify_safe_permissions(hook_dir / 'pre-push', 'pre-push hook')

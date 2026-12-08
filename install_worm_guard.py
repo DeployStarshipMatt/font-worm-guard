@@ -41,15 +41,27 @@ def legacy_hook_body(previous, backup):
     command = ' '.join(shlex.quote(part) for part in [interpreter, *args])
     return f'{command} {shlex.quote(backup.as_posix())} "$@"'
 
-def _check_not_world_writable(path, label):
-    if path.exists() and not path.is_symlink():
+_OS_ROOT_SYMLINKS = {pathlib.Path('/var'), pathlib.Path('/tmp'), pathlib.Path('/etc')}
+
+
+def _check_not_world_writable(path, label, allow_leaf_symlink=False):
+    if not allow_leaf_symlink and path.is_symlink():
+        raise ValueError(f'Refusing symlinked {label}: {path}')
+    cur = path.parent
+    while cur != cur.parent:
+        if cur.is_symlink() and cur not in _OS_ROOT_SYMLINKS:
+            raise ValueError(f'Refusing {label} under symlinked parent directory: {cur}')
+        cur = cur.parent
+    if not path.is_symlink() and path.exists():
         mode = stat.S_IMODE(path.stat().st_mode)
         if mode & stat.S_IWOTH:
             raise ValueError(f'Refusing world-writable {label}: {path} (mode {oct(mode)})')
 
 
 def install(repo):
-    repo = pathlib.Path(repo).resolve()
+    raw_repo = pathlib.Path(repo)
+    _check_not_world_writable(raw_repo, 'repository directory')
+    repo = raw_repo.resolve()
     if not repo.exists():
         raise ValueError(f'Target repository directory does not exist: {repo}')
     if not repo.is_dir():
@@ -65,11 +77,20 @@ def install(repo):
     hook.parent.mkdir(parents=True, exist_ok=True)
     backup = hook.with_name('pre-push.before-worm-guard')
     scanner = common / 'font-worm-guard.py'
+    raw_hooks = subprocess.run(
+        ['git', '-C', str(repo), 'config', '--get', 'core.hooksPath'],
+        text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    if raw_hooks.returncode == 0 and raw_hooks.stdout.strip():
+        raw_hp = pathlib.Path(raw_hooks.stdout.strip())
+        if not raw_hp.is_absolute():
+            raw_hp = raw_repo / raw_hp
+        _check_not_world_writable(raw_hp, 'configured hooks directory')
     _check_not_world_writable(repo, 'repository directory')
     _check_not_world_writable(hook.parent, 'hooks directory')
-    _check_not_world_writable(hook, 'pre-push hook')
-    _check_not_world_writable(backup, 'pre-push backup')
-    _check_not_world_writable(scanner, 'scanner copy')
+    _check_not_world_writable(hook, 'pre-push hook', allow_leaf_symlink=True)
+    _check_not_world_writable(backup, 'pre-push backup', allow_leaf_symlink=True)
+    _check_not_world_writable(scanner, 'scanner copy', allow_leaf_symlink=True)
     if hook.is_symlink():
         raise ValueError('Refusing to replace a symlinked pre-push hook')
     if hook.is_dir():
