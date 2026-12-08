@@ -1,4 +1,4 @@
-# Rollback & Hook Uninstall Runbook
+# Rollback, Automated Backups & Hook Recovery Runbook
 
 ## 1. Repository Release Rollback
 
@@ -16,16 +16,38 @@ python -B -m py_compile worm_guard.py install_worm_guard.py tests/test_worm_guar
 python -B -m unittest discover -s tests -v
 ```
 
-## 2. Target Repository Pre-Push Hook Rollback / Uninstall
+## 2. Automated Hook Backups & Disaster Recovery
 
-If an installed pre-push guard needs to be reverted in a target repository:
+Every run of `install_worm_guard.py` automatically captures a SHA-256 verified recovery snapshot inside `<git-common-dir>/font-worm-guard-backups/` (or a custom `--backup-dir`) before modifying the target repository's hooks or scanner copy. Older snapshots are pruned only after a newly created snapshot passes full manifest and digest verification.
+
+```bash
+# Capture an on-demand verified snapshot (retaining up to 10 snapshots by default)
+python install_worm_guard.py /path/to/target --backup --max-backups 10
+
+# List snapshots newest-first with live integrity status
+python install_worm_guard.py /path/to/target --list-backups
+
+# Verify the latest snapshot (or a specific --snapshot ID) fail-closed
+python install_worm_guard.py /path/to/target --verify-backup
+python install_worm_guard.py /path/to/target --verify-backup --snapshot <snapshot_id>
+
+# Verify and atomically restore hook and scanner state (fails closed without modifying live files if tampered)
+python install_worm_guard.py /path/to/target --restore
+python install_worm_guard.py /path/to/target --restore --snapshot <snapshot_id>
+```
+
+Restoring a `pre-install` snapshot captured before initial installation returns `pre-push` to its exact original contents and permissions (or removes `pre-push` if none existed), and removes `pre-push.before-worm-guard` and `<git-common-dir>/font-worm-guard.py`.
+
+## 3. Manual Target Repository Pre-Push Hook Rollback / Uninstall
+
+If an installed pre-push guard needs to be reverted manually in a target repository:
 
 1. Locate the effective hooks directory (`git rev-parse --git-path hooks` or the configured `core.hooksPath`).
 2. Review any edits made after installation before restoring.
 3. Restore `pre-push.before-worm-guard` over `pre-push` (or remove `pre-push` if no prior hook existed), and remove the copied `font-worm-guard.py` inside the Git common directory (`git rev-parse --git-common-dir`).
 4. To upgrade to a known-good scanner version, re-run `python install_worm_guard.py /path/to/target` from the verified checkout.
 
-## 3. Post-Rollback Verification
+## 4. Post-Rollback Verification
 
 1. Run `python -B worm_guard.py --repo . --ref HEAD` and confirm exit code `0`.
 2. Confirm `python -B -m unittest discover -s tests -v` passes the full unit test suite with zero failures.

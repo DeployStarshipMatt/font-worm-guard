@@ -55,8 +55,13 @@ unsupported tag targets fail closed.
 
 Review the target's existing `core.hooksPath` before installation: a custom hooks
 directory may be shared with other repositories. Reinstall from a reviewed tool
-version to update the scanner. To uninstall, restore `pre-push.before-worm-guard`
-to `pre-push` in the effective hooks directory; do not overwrite later hook edits.
+version to update the scanner. Each install also creates a SHA-256 verified
+recovery snapshot in `<git-common-dir>/font-worm-guard-backups/` (manageable via
+`--backup`, `--list-backups`, `--verify-backup`, and `--restore`, or a custom
+`--backup-dir`). To uninstall or recover, run `python install_worm_guard.py
+/path/to/project --restore --snapshot <id>` (see [rollback runbook](docs/ROLLBACK.md))
+or manually restore `pre-push.before-worm-guard` to `pre-push` in the effective
+hooks directory; do not overwrite later hook edits.
 
 ## What it detects
 
