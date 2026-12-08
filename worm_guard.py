@@ -270,6 +270,8 @@ def main(argv=None):
     parser.add_argument('--allow-ref-prefix', action='append', default=[], help='Permitted ref prefix under refs/ (repeatable)')
     parser.add_argument('--deny-ref-prefix', action='append', default=[], help='Denied ref prefix under refs/ (repeatable)')
     parser.add_argument('--strict-permissions', action='store_true', help='Fail closed if hook/repo paths are world-writable')
+    parser.add_argument('--scorecard-ledger', help='Optional local JSON ledger path to record scan outcome metrics (offline, zero-telemetry)')
+    parser.add_argument('--department', help='Department or repo label used when recording to --scorecard-ledger')
     args = parser.parse_args(argv)
     if args.all_refs and (args.pre_push or args.base):
         parser.error('--all-refs cannot be combined with --pre-push or --base')
@@ -325,7 +327,25 @@ def main(argv=None):
         for path, oid, rule in findings:
             print('BLOCK ' + repr(path) + ': ' + rule)
         print(f'Worm guard: {len(commits)} commit(s), {count} unique blobs, {len(findings)} finding(s).')
-        return 1 if findings else 0
+        rc = 1 if findings else 0
+        if args.scorecard_ledger:
+            import scorecard_monitor
+            dept = args.department or pathlib.Path(args.repo).resolve().name or 'default'
+            event = scorecard_monitor.ScanEvent(
+                department=dept,
+                timestamp_utc=scorecard_monitor.format_utc(scorecard_monitor.utc_now()),
+                commits=len(commits),
+                blobs=count,
+                findings=len(findings),
+                exit_code=rc,
+                repo=str(args.repo),
+            )
+            scorecard_monitor.record_scan_event(
+                args.scorecard_ledger,
+                event,
+                strict_permissions=True if args.strict_permissions else True,
+            )
+        return rc
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print('Worm guard could not complete; upload blocked (' + type(error).__name__ + ').', file=sys.stderr)
         return 2

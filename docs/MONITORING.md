@@ -15,3 +15,8 @@
 
 - Manual `workflow_dispatch` verification runs in `.github/workflows/ci.yml` execute syntax checks, the full unittest suite, and secret scanning.
 - When `CI_ALERT_WEBHOOK_URL` is configured as a repository secret, CI failures post a minimal commit-SHA alert (never file contents or scan logs) to the operations channel.
+
+## 4. Offline Department Scorecards & Silence Alerts (`scorecard_monitor.py`)
+
+- Pass `--scorecard-ledger <path>` (and optional `--department <name>`) to `worm_guard.py` to record local pass/block/error counts in a tamper-validated JSON ledger without network telemetry.
+- Run `python3 scorecard_monitor.py --ledger <path> --expect-department <name> --max-silence-seconds 86400 --json` to evaluate department health (`0` = `GREEN`, `1` = silence or failure alert active, `2` = corrupt/missing/unsafe ledger).
