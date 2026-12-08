@@ -20,3 +20,8 @@
 
 - Pass `--scorecard-ledger <path>` (and optional `--department <name>`) to `worm_guard.py` to record local pass/block/error counts in a tamper-validated JSON ledger without network telemetry.
 - Run `python3 scorecard_monitor.py --ledger <path> --expect-department <name> --max-silence-seconds 86400 --json` to evaluate department health (`0` = `GREEN`, `1` = silence or failure alert active, `2` = corrupt/missing/unsafe ledger).
+
+## 5. Offline End-to-End Walkthrough & Characterization Harness (`walkthrough_e2e.py`)
+
+- Run `python3 walkthrough_e2e.py --dry-run` to validate scenario bounds and output path permissions without filesystem mutations, or `python3 walkthrough_e2e.py --output <path> --json` to run all isolated local Git scenarios and write a `0600` JSON report (`0` = `PASS`/`DRY_RUN`, `1` = scenario `FAIL`, `2` = invalid arguments, bound violation, or corrupt/unsafe report).
+- Verify saved reports fail-closed with `python3 walkthrough_e2e.py --verify-report <path>`.

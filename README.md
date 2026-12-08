@@ -79,16 +79,21 @@ appropriate; do not automatically remove code or blanket-ignore the warning.
 No project-specific allowlist, private incident signatures, payload samples,
 customer details, or third-party allegations are included.
 
-## Tests
+## Tests and offline walkthrough
 
 ```sh
 python -m unittest discover -s tests -v
+python walkthrough_e2e.py --dry-run
+python walkthrough_e2e.py --json
 ```
 
 Tests use inert byte fixtures and temporary local Git repositories. They verify
 that an actual push is rejected before a remote branch is created, that
 intermediate payloads cannot be hidden by a clean tip or unrelated remote, and
-that existing hook input is preserved. They do not run malware.
+that existing hook input is preserved. `walkthrough_e2e.py` also runs a
+self-contained offline walkthrough across all six rule families, quota and
+ref-access denials, hook backup/restore, and scorecard recovery (with `--dry-run`,
+`--output <path>`, and `--verify-report <path>`). They do not run malware.
 
 ## CI and enforcement boundaries
 
