@@ -327,9 +327,11 @@ class WorkflowParity(unittest.TestCase):
 
     ROOT = pathlib.Path(__file__).resolve().parents[1]
     VERIFY_COMMANDS = (
-        'python -B -m py_compile worm_guard.py install_worm_guard.py tests/test_worm_guard.py',
+        'python -B -c "import pathlib, py_compile; [py_compile.compile(str(p), doraise=True) for p in sorted(pathlib.Path(\'.\').rglob(\'*.py\'))]"',
+        'python -B validate_contracts.py --self-test',
         'python -B -m unittest discover -s tests -v',
         'python -B worm_guard.py --repo . --ref HEAD',
+        'python -B -c "import pathlib, subprocess, sys, tempfile; td = tempfile.TemporaryDirectory(prefix=\'fwg-ci-\'); p = pathlib.Path(td.name) / \'ledger.json\'; rc = subprocess.call([sys.executable, \'-B\', \'worm_guard.py\', \'--repo\', \'.\', \'--ref\', \'HEAD\', \'--scorecard-ledger\', str(p), \'--department\', \'ci\']); rc = rc if rc else subprocess.call([sys.executable, \'-B\', \'scorecard_monitor.py\', \'--ledger\', str(p), \'--expect-department\', \'ci\', \'--max-consecutive-failures\', \'1\']); td.cleanup(); sys.exit(rc)"',
     )
 
     def read_workflow(self, name):
@@ -367,7 +369,32 @@ class WorkflowParity(unittest.TestCase):
             self.assertIn('persist-credentials: false', text)
             self.assertIn('fetch-depth: 0', text)
             refs.update(found)
+        tb = (self.ROOT / 'examples' / 'trusted-base-scan.yml').read_text(encoding='utf-8')
+        tb_checkout = self.checkout_refs(tb)
+        self.assertEqual(len(tb_checkout), 1)
+        self.assertRegex(tb_checkout[0].split('@', 1)[1], r'^[0-9a-f]{40}$')
+        self.assertNotIn('actions/checkout@v', tb)
+        self.assertNotIn('actions/setup-python@v', tb)
+        refs.update(tb_checkout)
         self.assertEqual(len(refs), 1, refs)
+
+    def test_both_workflows_include_guarded_failure_alert_hook(self):
+        for name in ('tests.yml', 'ci.yml'):
+            text = self.read_workflow(name)
+            self.assertIn('Notify on failure', text, name)
+            self.assertIn('CI_ALERT_WEBHOOK_URL', text, name)
+
+    def test_standalone_worm_guard_secrets_scan_fails_closed_exit_2(self):
+        import shutil
+        with tempfile.TemporaryDirectory() as tmp:
+            standalone = pathlib.Path(tmp) / 'worm_guard.py'
+            shutil.copy2(self.ROOT / 'worm_guard.py', standalone)
+            proc = subprocess.run(
+                [sys.executable, '-B', str(standalone), '--repo', str(self.ROOT), '--ref', 'HEAD', '--secrets-scan'],
+                capture_output=True, text=True, cwd=tmp,
+            )
+            self.assertEqual(proc.returncode, 2, proc.stderr)
+            self.assertIn('ModuleNotFoundError', proc.stderr)
 
 NA_AARRR_STAGES = ('Acquisition', 'Referral', 'Revenue')
 UNVERIFIED_AARRR_STAGES = ('Activation', 'Retention')

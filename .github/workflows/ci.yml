@@ -18,18 +18,23 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.11"
-      - name: Compile check
-        run: python -B -m py_compile worm_guard.py install_worm_guard.py tests/test_worm_guard.py
+      - name: Compile check (all Python modules)
+        run: python -B -c "import pathlib, py_compile; [py_compile.compile(str(p), doraise=True) for p in sorted(pathlib.Path('.').rglob('*.py'))]"
+      - name: Contract schema self-test
+        run: python -B validate_contracts.py --self-test
       - name: Unit & Git integration tests
         run: python -B -m unittest discover -s tests -v
       - name: Self-scan HEAD
         run: python -B worm_guard.py --repo . --ref HEAD
+      - name: Scorecard SLI gate
+        run: python -B -c "import pathlib, subprocess, sys, tempfile; td = tempfile.TemporaryDirectory(prefix='fwg-ci-'); p = pathlib.Path(td.name) / 'ledger.json'; rc = subprocess.call([sys.executable, '-B', 'worm_guard.py', '--repo', '.', '--ref', 'HEAD', '--scorecard-ledger', str(p), '--department', 'ci']); rc = rc if rc else subprocess.call([sys.executable, '-B', 'scorecard_monitor.py', '--ledger', str(p), '--expect-department', 'ci', '--max-consecutive-failures', '1']); td.cleanup(); sys.exit(rc)"
       - name: Secret scan
         uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - name: Notify on failure
         if: failure()
+        shell: bash
         env:
           CI_ALERT_WEBHOOK_URL: ${{ secrets.CI_ALERT_WEBHOOK_URL }}
           SHA: ${{ github.sha }}

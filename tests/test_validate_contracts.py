@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -158,6 +159,115 @@ class CliTests(unittest.TestCase):
                     vc.main(["--contract", "scorecard_event.v1", "--file", str(Path(tmp) / "missing.json")]),
                     2,
                 )
+
+
+
+
+class HardeningAndLiveSchemaTests(unittest.TestCase):
+    def test_rejects_backslash_drive_nul_proto_and_symlink_file(self):
+        valid_manifest = {
+            "schemaVersion": "1.0",
+            "backupId": "bk-2",
+            "createdAtUtc": "2026-12-08T19:00:00Z",
+            "files": [{"path": "hooks/pre-push", "sha256": HEX64, "sizeBytes": 10}],
+        }
+        for bad_path in (r"hooks\..\..\etc\passwd", "C:/Windows/System32", "hooks/pre\x00push"):
+            with self.assertRaises(vc.ContractValidationError, msg=bad_path):
+                vc.validate_contract(
+                    "backup_manifest.v1",
+                    {**valid_manifest, "files": [{"path": bad_path, "sha256": HEX64, "sizeBytes": 10}]},
+                )
+        with self.assertRaisesRegex(vc.ContractValidationError, "Forbidden JSON key"):
+            vc.strict_loads('{"__proto__": {"admin": true}}')
+        with self.assertRaisesRegex(vc.ContractValidationError, "Forbidden JSON key"):
+            vc.validate_contract("scorecard_event.v1", {"__proto__": {}, "schemaVersion": "1.0"})
+
+        with tempfile.TemporaryDirectory() as tmp:
+            real = Path(tmp) / "real.json"
+            real.write_text(
+                json.dumps({
+                    "schemaVersion": "1.0", "department": "ops", "timestampUtc": "2026-12-08T19:00:00Z",
+                    "status": "pass", "exitCode": 0, "durationMs": 1,
+                }),
+                encoding="utf-8",
+            )
+            link = Path(tmp) / "link.json"
+            link.symlink_to(real)
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc = vc.main(["--contract", "scorecard_event.v1", "--file", str(link)])
+            self.assertEqual(rc, 2)
+            self.assertIn("symlink", err.getvalue().lower())
+
+    def test_walkthrough_receipt_rejects_forged_pass_and_bad_fail_and_validates_optional_fields(self):
+        with self.assertRaisesRegex(vc.ContractValidationError, "contradicts"):
+            vc.validate_contract("walkthrough_receipt.v1", {
+                "schemaVersion": "1.0",
+                "walkthroughId": "WT-FORGED",
+                "executedAtUtc": "2026-12-08T19:00:00Z",
+                "verdict": "PASS",
+                "passedCount": 1,
+                "failedCount": 0,
+                "scenarios": [{"id": "WT-01", "status": "Fail"}],
+            })
+        with self.assertRaisesRegex(vc.ContractValidationError, "failedCount == 0"):
+            vc.validate_contract("walkthrough_receipt.v1", {
+                "schemaVersion": "1.0",
+                "walkthroughId": "WT-BADFAIL",
+                "executedAtUtc": "2026-12-08T19:00:00Z",
+                "verdict": "FAIL",
+                "passedCount": 1,
+                "failedCount": 0,
+                "scenarios": [{"id": "WT-01", "status": "Pass"}],
+            })
+        with self.assertRaises(vc.ContractValidationError):
+            vc.validate_contract("walkthrough_receipt.v1", {
+                "schemaVersion": "1.0",
+                "walkthroughId": "WT-BADNOTE",
+                "executedAtUtc": "2026-12-08T19:00:00Z",
+                "verdict": "PASS",
+                "passedCount": 1,
+                "failedCount": 0,
+                "notes": 12345,
+                "scenarios": [{"id": "WT-01", "status": "Pass"}],
+            })
+        with self.assertRaises(vc.ContractValidationError):
+            vc.validate_contract("walkthrough_receipt.v1", {
+                "schemaVersion": "1.0",
+                "walkthroughId": "WT-BADDETAIL",
+                "executedAtUtc": "2026-12-08T19:00:00Z",
+                "verdict": "PASS",
+                "passedCount": 1,
+                "failedCount": 0,
+                "scenarios": [{"id": "WT-01", "status": "Pass", "detail": ""}],
+            })
+
+    def test_live_emitted_dicts_from_all_four_modules_validate_cleanly(self):
+        import audit_trail
+        import install_worm_guard
+        import scorecard_monitor
+        import walkthrough_e2e
+
+        ev = scorecard_monitor.ScanEvent("ci", "2026-12-08T19:00:00Z", 1, 2, 0, 0, ".").to_dict()
+        self.assertEqual(vc.validate_contract("scorecard_event.v1", ev)["status"], "PASS")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "audit.jsonl"
+            audit_trail.record_audit_event(log, action="scan", outcome="ALLOWED", actor="ci", resource=".", reason="ok")
+            rec = vc.strict_loads(log.read_text(encoding="utf-8").strip())
+            self.assertEqual(vc.validate_contract("audit_entry.v1", rec)["outcome"], "ALLOWED")
+
+        dry = walkthrough_e2e.run_walkthrough(walkthrough_e2e.WalkthroughConfig(dry_run=True))
+        self.assertEqual(vc.validate_contract("walkthrough_receipt.v1", dry)["status"], "DRY_RUN")
+        live_wt = walkthrough_e2e.run_walkthrough(walkthrough_e2e.WalkthroughConfig(scenarios=("clean-scan",)))
+        self.assertEqual(vc.validate_contract("walkthrough_receipt.v1", live_wt)["status"], "PASS")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            manifest = install_worm_guard.create_backup(repo, reason="contract-test")
+            self.assertEqual(vc.validate_contract("backup_manifest.v1", manifest)["schemaVersion"], "1.0")
 
 
 if __name__ == "__main__":

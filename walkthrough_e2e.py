@@ -19,6 +19,7 @@ from typing import Callable
 
 import install_worm_guard
 import scorecard_monitor
+import validate_contracts
 import worm_guard
 
 WALKTHROUGH_SCHEMA_VERSION = '1.0'
@@ -484,6 +485,7 @@ def validate_walkthrough_report(payload: object) -> dict[str, object]:
         raise ValueError('Scenario status tallies do not match summary counts')
     if mode == 'dry-run' and actual['PLANNED'] != planned:
         raise ValueError('Dry-run report scenarios must all have status PLANNED')
+    validate_contracts.validate_contract('walkthrough_receipt.v1', payload)
     return payload
 
 

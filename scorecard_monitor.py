@@ -14,6 +14,7 @@ import sys
 import tempfile
 
 import audit_trail
+import validate_contracts
 from worm_guard import AccessDeniedError, parse_positive_int, verify_safe_permissions
 
 LEDGER_SCHEMA_VERSION = '1.0'
@@ -198,6 +199,7 @@ def record_scan_event(
     events: list[ScanEvent] = []
     if p.exists():
         events = load_scorecard_ledger(p, strict_permissions=strict_permissions)
+    validate_contracts.validate_contract('scorecard_event.v1', event.to_dict())
     events.append(event)
     if len(events) > max_events:
         events = events[-max_events:]

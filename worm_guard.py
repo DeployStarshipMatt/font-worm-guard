@@ -421,7 +421,7 @@ def main(argv=None):
             print('BLOCK ' + repr(path) + ': ' + rule)
         print(f'Worm guard: {commits_count} commit(s), {blobs_count} unique blobs, {findings_count} finding(s).')
         rc = 1 if findings else 0
-    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+    except (OSError, ValueError, ImportError, subprocess.CalledProcessError) as error:
         print('Worm guard could not complete; upload blocked (' + type(error).__name__ + ').', file=sys.stderr)
         if args.scorecard_ledger is not None:
             try:
