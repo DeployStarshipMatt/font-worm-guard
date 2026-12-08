@@ -198,19 +198,20 @@ class GitIntegration(unittest.TestCase):
                      '#!/bin/dash -e\nexit 0\n','#!\nexit 0\n'):
             self.assertEqual(body(text,backup),text)
         quoted="/repo/.git/hooks/pre-push.before-worm-guard \"$@\""
-        self.assertEqual(body('#!/bin/bash\n[[ 1 ]]\n',backup),'/bin/bash '+quoted)
-        self.assertEqual(body('#!/usr/bin/env bash\r\n[[ 1 ]]\r\n',backup),'/usr/bin/env bash '+quoted)
-        self.assertEqual(body('#!/usr/bin/env -S node --no-warnings\n',backup),
-                         "/usr/bin/env '-S node --no-warnings' "+quoted)
-        # Trailing whitespace must not leak into the interpreter arguments.
-        self.assertEqual(body('#!/usr/bin/env bash   \n',backup),'/usr/bin/env bash '+quoted)
-        self.assertEqual(body('#!/bin/bash -e   \n',backup),'/bin/bash -e '+quoted)
-        self.assertEqual(body('#!/usr/bin/env -S node --no-warnings  \n',backup),
-                         "/usr/bin/env '-S node --no-warnings' "+quoted)
-        self.assertEqual(body('#!/usr/bin/env sh   \nexit 0\n',backup),'#!/usr/bin/env sh   \nexit 0\n')
-        # Ordinary interpreter flags are passed as separate arguments.
-        self.assertEqual(body('#!/bin/bash -e -u\n',backup),'/bin/bash -e -u '+quoted)
-        self.assertEqual(body('#! /usr/bin/env bash -e\n',backup),'/usr/bin/env bash -e '+quoted)
+        for raw, expected in (
+            ('#!/bin/bash\n[[ 1 ]]\n', '/bin/bash '+quoted),
+            ('#!/usr/bin/env bash\r\n[[ 1 ]]\r\n', '/usr/bin/env bash '+quoted),
+            ('#!/usr/bin/env -S node --no-warnings\n', "/usr/bin/env '-S node --no-warnings' "+quoted),
+            # Trailing whitespace must not leak into the interpreter arguments.
+            ('#!/usr/bin/env bash   \n', '/usr/bin/env bash '+quoted),
+            ('#!/bin/bash -e   \n', '/bin/bash -e '+quoted),
+            ('#!/usr/bin/env -S node --no-warnings  \n', "/usr/bin/env '-S node --no-warnings' "+quoted),
+            ('#!/usr/bin/env sh   \nexit 0\n', '#!/usr/bin/env sh   \nexit 0\n'),
+            # Ordinary interpreter flags are passed as separate arguments.
+            ('#!/bin/bash -e -u\n', '/bin/bash -e -u '+quoted),
+            ('#! /usr/bin/env bash -e\n', '/usr/bin/env bash -e '+quoted),
+        ):
+            self.assertEqual(body(raw, backup), expected)
 
     def test_multi_flag_legacy_hook_with_trailing_space_runs(self):
         # Separate flags plus trailing spaces must reach the interpreter as clean arguments.
@@ -230,57 +231,45 @@ class GitIntegration(unittest.TestCase):
             text=True,
         )
 
+    def assert_installer_refused(self, target, expected_msg, *, case_insensitive=False):
+        res = self.run_installer(str(target))
+        self.assertEqual(res.returncode, 2)
+        haystack = res.stderr.lower() if case_insensitive else res.stderr
+        self.assertIn(expected_msg, haystack)
+        self.assertNotIn('Traceback', res.stderr)
+
     def test_installer_cli_refusals_exit_2_without_traceback(self):
         # 1. Nonexistent target directory
-        missing = self.run_installer(str(self.root / 'does-not-exist'))
-        self.assertEqual(missing.returncode, 2)
-        self.assertIn('refused', missing.stderr.lower())
-        self.assertNotIn('Traceback', missing.stderr)
+        self.assert_installer_refused(self.root / 'does-not-exist', 'refused', case_insensitive=True)
 
         # 2. Existing regular file instead of directory
         plain_file = self.root / 'not-a-dir.txt'
         plain_file.write_text('x', encoding='utf-8')
-        not_dir = self.run_installer(str(plain_file))
-        self.assertEqual(not_dir.returncode, 2)
-        self.assertIn('not a directory', not_dir.stderr)
-        self.assertNotIn('Traceback', not_dir.stderr)
+        self.assert_installer_refused(plain_file, 'not a directory')
 
         # 3. Non-git directory
         non_git = self.root / 'plain-dir'
         non_git.mkdir()
-        not_repo = self.run_installer(str(non_git))
-        self.assertEqual(not_repo.returncode, 2)
-        self.assertIn('not a valid Git repository', not_repo.stderr)
-        self.assertNotIn('Traceback', not_repo.stderr)
+        self.assert_installer_refused(non_git, 'not a valid Git repository')
 
         # 4. Pre-existing hook path is a directory
         hooks_dir = self.repo / '.git/hooks'
         hooks_dir.mkdir(exist_ok=True)
         hook_path = hooks_dir / 'pre-push'
         hook_path.mkdir()
-        hook_is_dir = self.run_installer(str(self.repo))
-        self.assertEqual(hook_is_dir.returncode, 2)
-        self.assertIn('Refusing to replace a pre-push directory', hook_is_dir.stderr)
-        self.assertNotIn('Traceback', hook_is_dir.stderr)
+        self.assert_installer_refused(self.repo, 'Refusing to replace a pre-push directory')
         hook_path.rmdir()
 
         # 5. Pre-existing backup without guard marker
         backup = hooks_dir / 'pre-push.before-worm-guard'
         backup.write_text('#!/bin/sh\necho prior\n', encoding='utf-8')
-        backup_exists = self.run_installer(str(self.repo))
-        self.assertEqual(backup_exists.returncode, 2)
-        self.assertIn('Backup already exists', backup_exists.stderr)
-        self.assertNotIn('Traceback', backup_exists.stderr)
+        self.assert_installer_refused(self.repo, 'Backup already exists')
         backup.unlink()
 
         # 6. Existing marked hook with missing backup
-        ok = self.run_installer(str(self.repo))
-        self.assertEqual(ok.returncode, 0)
+        self.assertEqual(self.run_installer(str(self.repo)).returncode, 0)
         backup.unlink()
-        missing_backup = self.run_installer(str(self.repo))
-        self.assertEqual(missing_backup.returncode, 2)
-        self.assertIn('Existing installation has no backup', missing_backup.stderr)
-        self.assertNotIn('Traceback', missing_backup.stderr)
+        self.assert_installer_refused(self.repo, 'Existing installation has no backup')
 
     def test_installer_symlink_refusals_exit_2(self):
         import contextlib
@@ -327,13 +316,7 @@ class GitIntegration(unittest.TestCase):
         self.assertEqual(sorted(py_modules), ['install_worm_guard', 'worm_guard'])
 
         scripts = project['scripts']
-        self.assertEqual(
-            scripts,
-            {
-                'font-worm-guard': 'worm_guard:main',
-                'install-worm-guard': 'install_worm_guard:main',
-            },
-        )
+        self.assertEqual(scripts, {'font-worm-guard': 'worm_guard:main', 'install-worm-guard': 'install_worm_guard:main'})
         for target in scripts.values():
             mod_name, func_name = target.split(':', 1)
             module = importlib.import_module(mod_name)
@@ -388,27 +371,10 @@ class WorkflowParity(unittest.TestCase):
 
 NA_AARRR_STAGES = ('Acquisition', 'Referral', 'Revenue')
 UNVERIFIED_AARRR_STAGES = ('Activation', 'Retention')
-NOT_ADOPTED_BRICKS = (
-    'gtm-seo-attribution-kit',
-    'rev-billing-subscriptions',
-    'ops-embedded-scorecard-l10',
-    'ops-feedback-ids-autofix',
-)
-BUSINESS_DOCS = (
-    'BUSINESS-PLAN.md',
-    'EOS-SCORECARD.md',
-    'GTM-PLAN.md',
-    'MARKETING-PLAYBOOK.md',
-    'DECISION-RATIONALE-LOG.md',
-)
-GROWTH_PATH_RE = re.compile(
-    r'(?:attribution|utm|seo|analytics|billing|entitlement|stripe|checkout|subscription|paywall)',
-    re.I,
-)
-GROWTH_CODE_RE = re.compile(
-    r'(?:\butm' + r'_(?:source|medium|campaign)\b|entitlements?|subscriptions?|billing|paywall)',
-    re.I,
-)
+NOT_ADOPTED_BRICKS = ('gtm-seo-attribution-kit', 'rev-billing-subscriptions', 'ops-embedded-scorecard-l10', 'ops-feedback-ids-autofix')
+BUSINESS_DOCS = ('BUSINESS-PLAN.md', 'EOS-SCORECARD.md', 'GTM-PLAN.md', 'MARKETING-PLAYBOOK.md', 'DECISION-RATIONALE-LOG.md')
+GROWTH_PATH_RE = re.compile(r'(?:attribution|utm|seo|analytics|billing|entitlement|stripe|checkout|subscription|paywall)', re.I)
+GROWTH_CODE_RE = re.compile(r'(?:\butm' + r'_(?:source|medium|campaign)\b|entitlements?|subscriptions?|billing|paywall)', re.I)
 FORBIDDEN_MODULES = frozenset({
     'stripe', 'analytics', 'segment', 'posthog', 'mixpanel', 'sentry_sdk', 'opentelemetry',
     'urllib', 'http', 'socket', 'socketserver', 'ssl', 'smtplib', 'ftplib', 'poplib', 'imaplib',
