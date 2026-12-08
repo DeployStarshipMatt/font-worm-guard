@@ -153,6 +153,34 @@ class TestScorecardValidationAndAlerts(unittest.TestCase):
 
 
 class TestScorecardPersistenceAndCliIntegration(unittest.TestCase):
+    @staticmethod
+    def _run_cli(fn, argv: list[str]) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = fn(argv)
+        return rc, out.getvalue(), err.getvalue()
+
+    def _run_monitor_json(self, ledger: pathlib.Path, *departments: str) -> tuple[int, dict]:
+        argv = ['--ledger', str(ledger), '--json']
+        for dept in departments:
+            argv.extend(['--expect-department', dept])
+        rc, out, _ = self._run_cli(scorecard_monitor.main, argv)
+        return rc, json.loads(out)
+
+    def _assert_malformed_ledgers_rejected(self, root: pathlib.Path) -> None:
+        bad_json_cases = {
+            'float-exit.json': '{"schemaVersion":"1.0","events":[{"department":"core","timestampUtc":"2026-12-08T10:00:00Z","commits":1,"blobs":1,"findings":0,"exitCode":0.0}]}',
+            'obj-repo.json': '{"schemaVersion":"1.0","events":[{"department":"core","timestampUtc":"2026-12-08T10:00:00Z","commits":1,"blobs":1,"findings":0,"exitCode":0,"repo":{"bad":1}}]}',
+            'null-repo.json': '{"schemaVersion":"1.0","events":[{"department":"core","timestampUtc":"2026-12-08T10:00:00Z","commits":1,"blobs":1,"findings":0,"exitCode":0,"repo":null}]}',
+            'bad-updated.json': '{"schemaVersion":"1.0","updatedAtUtc":"0000-01-01T00:00:00Z","events":[]}',
+        }
+        for fname, body in bad_json_cases.items():
+            p = root / fname
+            p.write_text(body, encoding='utf-8')
+            with self.subTest(case=fname):
+                with self.assertRaises(ValueError):
+                    scorecard_monitor.load_scorecard_ledger(p)
+
     def test_duplicate_keys_symlink_and_directory_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
@@ -174,18 +202,7 @@ class TestScorecardPersistenceAndCliIntegration(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'Forbidden JSON key'):
                 scorecard_monitor.load_scorecard_ledger(proto)
 
-            bad_json_cases = {
-                'float-exit.json': '{"schemaVersion":"1.0","events":[{"department":"core","timestampUtc":"2026-12-08T10:00:00Z","commits":1,"blobs":1,"findings":0,"exitCode":0.0}]}',
-                'obj-repo.json': '{"schemaVersion":"1.0","events":[{"department":"core","timestampUtc":"2026-12-08T10:00:00Z","commits":1,"blobs":1,"findings":0,"exitCode":0,"repo":{"bad":1}}]}',
-                'null-repo.json': '{"schemaVersion":"1.0","events":[{"department":"core","timestampUtc":"2026-12-08T10:00:00Z","commits":1,"blobs":1,"findings":0,"exitCode":0,"repo":null}]}',
-                'bad-updated.json': '{"schemaVersion":"1.0","updatedAtUtc":"0000-01-01T00:00:00Z","events":[]}',
-            }
-            for fname, body in bad_json_cases.items():
-                p = root / fname
-                p.write_text(body, encoding='utf-8')
-                with self.subTest(case=fname):
-                    with self.assertRaises(ValueError):
-                        scorecard_monitor.load_scorecard_ledger(p)
+            self._assert_malformed_ledgers_rejected(root)
 
             dir_ledger = root / 'dir.json'
             dir_ledger.mkdir()
@@ -209,15 +226,10 @@ class TestScorecardPersistenceAndCliIntegration(unittest.TestCase):
                 finally:
                     ww_ledger.chmod(0o600)
 
-            with contextlib.redirect_stderr(io.StringIO()):
-                rc_missing = scorecard_monitor.main(['--ledger', str(root / 'missing.json')])
-            self.assertEqual(rc_missing, 2)
-
+            self.assertEqual(self._run_cli(scorecard_monitor.main, ['--ledger', str(root / 'missing.json')])[0], 2)
             valid_empty = root / 'empty.json'
             valid_empty.write_text('{"schemaVersion":"1.0","events":[]}', encoding='utf-8')
-            with contextlib.redirect_stderr(io.StringIO()):
-                rc_empty_now = scorecard_monitor.main(['--ledger', str(valid_empty), '--now-utc', ''])
-            self.assertEqual(rc_empty_now, 2)
+            self.assertEqual(self._run_cli(scorecard_monitor.main, ['--ledger', str(valid_empty), '--now-utc', ''])[0], 2)
 
     def test_worm_guard_records_scorecard_ledger_and_cli_evaluates_exit_codes(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -227,40 +239,21 @@ class TestScorecardPersistenceAndCliIntegration(unittest.TestCase):
             _init_committed_repo(repo)
             ledger = root / 'ledger.json'
 
-            with contextlib.redirect_stdout(io.StringIO()):
-                rc_scan = worm_guard.main([
-                    '--repo', str(repo),
-                    '--ref', 'HEAD',
-                    '--scorecard-ledger', str(ledger),
-                    '--department', 'payments',
-                ])
+            rc_scan, _, _ = self._run_cli(worm_guard.main, [
+                '--repo', str(repo), '--ref', 'HEAD', '--scorecard-ledger', str(ledger), '--department', 'payments',
+            ])
             self.assertEqual(rc_scan, 0)
             self.assertTrue(ledger.is_file())
 
-            out_ok = io.StringIO()
-            with contextlib.redirect_stdout(out_ok):
-                rc_mon = scorecard_monitor.main([
-                    '--ledger', str(ledger),
-                    '--expect-department', 'payments',
-                    '--json',
-                ])
+            rc_mon, rep_ok = self._run_monitor_json(ledger, 'payments')
             self.assertEqual(rc_mon, 0)
-            rep_ok = json.loads(out_ok.getvalue())
             self.assertEqual(rep_ok['status'], 'GREEN')
             self.assertEqual(rep_ok['departmentCount'], 1)
             self.assertEqual(rep_ok['departments'][0]['totalScans'], 1)
 
             # Missing expected department triggers SILENCE_MISSING exit code 1.
-            out_alert = io.StringIO()
-            with contextlib.redirect_stdout(out_alert):
-                rc_alert = scorecard_monitor.main([
-                    '--ledger', str(ledger),
-                    '--expect-department', 'payments',
-                    '--expect-department', 'security',
-                    '--json',
-                ])
+            rc_alert, rep_alert = self._run_monitor_json(ledger, 'payments', 'security')
             self.assertEqual(rc_alert, 1)
-            rep_alert = json.loads(out_alert.getvalue())
             self.assertEqual(rep_alert['status'], 'SILENT')
             self.assertEqual(rep_alert['alerts'][0]['code'], 'SILENCE_MISSING')
 
@@ -272,46 +265,21 @@ class TestScorecardPersistenceAndCliIntegration(unittest.TestCase):
             _init_committed_repo(repo)
             ledger = root / 'error-ledger.json'
 
-            # 1. Missing ref triggers exitCode=2 and records an ERROR event.
-            err1 = io.StringIO()
-            with contextlib.redirect_stderr(err1):
-                rc_missing_ref = worm_guard.main([
-                    '--repo', str(repo),
-                    '--ref', 'refs/heads/does-not-exist',
-                    '--scorecard-ledger', str(ledger),
-                    '--department', 'platform',
+            failure_cases = (
+                (['--ref', 'refs/heads/does-not-exist'], 'CalledProcessError'),
+                (['--ref', 'HEAD', '--max-blob-bytes', '1'], 'QuotaExceededError'),
+                (['--ref', 'refs/heads/main', '--deny-ref-prefix', 'refs/heads/'], 'AccessDeniedError'),
+            )
+            for extra_args, expected_err in failure_cases:
+                rc, _, err = self._run_cli(worm_guard.main, [
+                    '--repo', str(repo), *extra_args, '--scorecard-ledger', str(ledger), '--department', 'platform',
                 ])
-            self.assertEqual(rc_missing_ref, 2)
-            self.assertIn('CalledProcessError', err1.getvalue())
+                self.assertEqual(rc, 2)
+                self.assertIn(expected_err, err)
+
             self.assertTrue(ledger.is_file())
             if os.name != 'nt':
                 self.assertEqual(stat.S_IMODE(ledger.stat().st_mode), 0o600)
-
-            # 2. Quota failure also records an exitCode=2 ERROR event.
-            err2 = io.StringIO()
-            with contextlib.redirect_stderr(err2):
-                rc_quota = worm_guard.main([
-                    '--repo', str(repo),
-                    '--ref', 'HEAD',
-                    '--max-blob-bytes', '1',
-                    '--scorecard-ledger', str(ledger),
-                    '--department', 'platform',
-                ])
-            self.assertEqual(rc_quota, 2)
-            self.assertIn('QuotaExceededError', err2.getvalue())
-
-            # 3. Ref access-policy denial also records an exitCode=2 ERROR event.
-            err3 = io.StringIO()
-            with contextlib.redirect_stderr(err3):
-                rc_denied = worm_guard.main([
-                    '--repo', str(repo),
-                    '--ref', 'refs/heads/main',
-                    '--deny-ref-prefix', 'refs/heads/',
-                    '--scorecard-ledger', str(ledger),
-                    '--department', 'platform',
-                ])
-            self.assertEqual(rc_denied, 2)
-            self.assertIn('AccessDeniedError', err3.getvalue())
 
             events = scorecard_monitor.load_scorecard_ledger(ledger)
             self.assertEqual(len(events), 3)
@@ -319,15 +287,8 @@ class TestScorecardPersistenceAndCliIntegration(unittest.TestCase):
             self.assertEqual(events[1].commits, 1)
 
             # Scorecard monitor derives errorCount=3 and emits CRITICAL SCANNER_ERROR + CONSECUTIVE_FAILURES.
-            mon_out = io.StringIO()
-            with contextlib.redirect_stdout(mon_out):
-                rc_mon = scorecard_monitor.main([
-                    '--ledger', str(ledger),
-                    '--expect-department', 'platform',
-                    '--json',
-                ])
+            rc_mon, report = self._run_monitor_json(ledger, 'platform')
             self.assertEqual(rc_mon, 1)
-            report = json.loads(mon_out.getvalue())
             self.assertEqual(report['status'], 'CRITICAL')
             dep = report['departments'][0]
             self.assertEqual(dep['errorCount'], 3)
@@ -337,48 +298,28 @@ class TestScorecardPersistenceAndCliIntegration(unittest.TestCase):
             self.assertIn('CONSECUTIVE_FAILURES', alert_codes)
 
             # Clean scan recovers status to GREEN while retaining historical errorCount.
-            with contextlib.redirect_stdout(io.StringIO()):
-                rc_ok = worm_guard.main([
-                    '--repo', str(repo),
-                    '--ref', 'HEAD',
-                    '--scorecard-ledger', str(ledger),
-                    '--department', 'platform',
-                ])
+            rc_ok, _, _ = self._run_cli(worm_guard.main, [
+                '--repo', str(repo), '--ref', 'HEAD', '--scorecard-ledger', str(ledger), '--department', 'platform',
+            ])
             self.assertEqual(rc_ok, 0)
-            mon_rec = io.StringIO()
-            with contextlib.redirect_stdout(mon_rec):
-                rc_rec = scorecard_monitor.main([
-                    '--ledger', str(ledger),
-                    '--expect-department', 'platform',
-                    '--json',
-                ])
+            rc_rec, rec_report = self._run_monitor_json(ledger, 'platform')
             self.assertEqual(rc_rec, 0)
-            rec_report = json.loads(mon_rec.getvalue())
             self.assertEqual(rec_report['status'], 'GREEN')
             self.assertEqual(rec_report['departments'][0]['errorCount'], 3)
             self.assertEqual(rec_report['departments'][0]['consecutiveFailures'], 0)
 
             # Invalid ledger / empty department fails closed cleanly (exit 2, no traceback) on both scan-fail and scan-pass paths.
-            bad_err_fail = io.StringIO()
-            with contextlib.redirect_stderr(bad_err_fail):
-                rc_double_fail = worm_guard.main([
-                    '--repo', str(repo),
-                    '--ref', 'refs/heads/missing',
-                    '--scorecard-ledger', str(ledger),
-                    '--department', '',
-                ])
+            rc_double_fail, _, bad_err_fail = self._run_cli(worm_guard.main, [
+                '--repo', str(repo), '--ref', 'refs/heads/missing', '--scorecard-ledger', str(ledger), '--department', '',
+            ])
             self.assertEqual(rc_double_fail, 2)
-            self.assertIn('could not record scorecard event', bad_err_fail.getvalue())
+            self.assertIn('could not record scorecard event', bad_err_fail)
 
-            bad_err_pass = io.StringIO()
-            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(bad_err_pass):
-                rc_pass_bad_ledger = worm_guard.main([
-                    '--repo', str(repo),
-                    '--ref', 'HEAD',
-                    '--scorecard-ledger', '',
-                ])
+            rc_pass_bad_ledger, _, bad_err_pass = self._run_cli(worm_guard.main, [
+                '--repo', str(repo), '--ref', 'HEAD', '--scorecard-ledger', '',
+            ])
             self.assertEqual(rc_pass_bad_ledger, 2)
-            self.assertIn('ValueError', bad_err_pass.getvalue())
+            self.assertIn('ValueError', bad_err_pass)
 
     def test_monitoring_doc_describes_schema_and_permission_validation_accurately(self) -> None:
         text = (REPO_ROOT / 'docs' / 'MONITORING.md').read_text(encoding='utf-8')
