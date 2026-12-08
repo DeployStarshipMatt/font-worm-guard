@@ -148,7 +148,7 @@ def font_error(data, ext):
             return 'invalid Embedded OpenType container'
     return None
 
-def inspect(path, data, oid=''):
+def inspect(path, data, oid='', *, include_secrets=False, content_denylist=()):
     p = pathlib.PurePosixPath(path)
     rules = []
     if re.search(rb"global\s*\[\s*['\"]!['\"]\s*\]\s*=", data):
@@ -173,6 +173,9 @@ def inspect(path, data, oid=''):
     if p.suffix.lower() in TEXT_EXTENSIONS:
         if re.search(rb'[\xf3][\xa0][\x84-\x87][\x80-\xbf](?:[\xf3][\xa0][\x84-\x87][\x80-\xbf]){15}', data):
             rules.append('hidden Unicode payload sequence')
+    if include_secrets:
+        import secrets_ip_guard
+        rules.extend(secrets_ip_guard.scan_blob(path, data, content_denylist=content_denylist))
     return sorted(set(rules))
 
 def git(repo, *args):
@@ -181,7 +184,7 @@ def git(repo, *args):
 def commit(repo, ref):
     return git(repo, 'rev-parse', '--verify', '--end-of-options', ref + '^{commit}').decode().strip()
 
-def scan_commits(repo, commits, quota=None):
+def scan_commits(repo, commits, quota=None, *, include_secrets=False, content_denylist=()):
     limits = quota if quota is not None else ScanQuota()
     unique_commits = set(commits)
     if len(unique_commits) > limits.max_commits:
@@ -214,7 +217,7 @@ def scan_commits(repo, commits, quota=None):
             data = proc.stdout.read(size)
             if len(data) != size or proc.stdout.read(1) != b'\n': raise ValueError('Truncated Git blob')
             for path in sorted(paths):
-                for rule in inspect(path, data, oid): findings.append((path, oid, rule))
+                for rule in inspect(path, data, oid, include_secrets=include_secrets, content_denylist=content_denylist): findings.append((path, oid, rule))
     finally:
         for stream in (proc.stdin, proc.stdout):
             if stream and not stream.closed:
@@ -343,6 +346,8 @@ def main(argv=None):
     parser.add_argument('--department', help='Department or repo label used when recording to --scorecard-ledger')
     parser.add_argument('--audit-log', help='Optional local append-only SHA-256 JSONL audit trail path (or FONT_WORM_GUARD_AUDIT_LOG; offline, zero-telemetry)')
     parser.add_argument('--actor', default='cli', help='Actor label recorded in --audit-log (default: cli)')
+    parser.add_argument('--secrets-scan', action='store_true', help='Also scan committed blobs for secrets, .env leaks, and content denylist rules')
+    parser.add_argument('--content-denylist', default=os.environ.get('FONT_WORM_GUARD_CONTENT_DENYLIST', ''), help='Comma-separated custom terms flagged when --secrets-scan is enabled')
     args = parser.parse_args(argv)
     if args.all_refs and (args.pre_push or args.base):
         parser.error('--all-refs cannot be combined with --pre-push or --base')
@@ -401,7 +406,14 @@ def main(argv=None):
                     if len(commits) > quota.max_commits:
                         raise QuotaExceededError(f'Commit scan quota exceeded ({len(commits)} > {quota.max_commits})')
         commits_count = len(commits)
-        findings, count = scan_commits(args.repo, commits, quota=quota)
+        denylist_terms = ()
+        if args.secrets_scan:
+            import secrets_ip_guard
+            denylist_terms = secrets_ip_guard.parse_content_denylist(args.content_denylist)
+        findings, count = scan_commits(
+            args.repo, commits, quota=quota,
+            include_secrets=args.secrets_scan, content_denylist=denylist_terms,
+        )
         blobs_count = count
         findings_count = len(findings)
         finding_rules = [rule for _, _, rule in findings]

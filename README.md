@@ -104,6 +104,8 @@ offline, append-only SHA-256 hash-chained decision and action audit trail
 `scorecard_monitor.py --audit-log` (see [monitoring contract](docs/MONITORING.md)).
 They do not run malware.
 
+- An offline, stdlib-only Secrets & IP Denylist Guard (`secrets_ip_guard.py`, plus `worm_guard.py --secrets-scan` / `--content-denylist`) for scanning directories or committed Git blobs against high-confidence secrets, private key headers, tracked `.env` files (while permitting `.env.example`/`.env.sample`/`.env.template`), external symlinks, oversized fail-closed files, custom terms (`FONT_WORM_GUARD_CONTENT_DENYLIST`), and SSRF/IP/CIDR/hostname/numeric-shorthand denylists (`--check-url`, `FONT_WORM_GUARD_IP_DENYLIST`, optional `--audit-log` and `--scorecard-ledger` integration; see [monitoring contract](docs/MONITORING.md)).
+
 ## CI and enforcement boundaries
 
 See [the trusted-base workflow example](examples/trusted-base-scan.yml) and

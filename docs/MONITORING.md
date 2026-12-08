@@ -36,3 +36,11 @@
 - **CLI Verification & Decision Logging:**
   - `python3 audit_trail.py verify --log <path> [--expect-head-hash <sha256>] [--min-entries <N>] --json` exits `0` (`VALID`), `1` (`INVALID` / tamper, sequence gap, duplicate or prototype JSON key, truncation, or checkpoint mismatch), or `2` (missing file, symlink/world-writable refusal, or invalid arguments).
   - `python3 audit_trail.py record-decision --log <path> --decision-id <ID> --actor <actor> --rationale <text> [--outcome DECIDED|APPROVED|REJECTED]` appends an immutable governance decision; `list` and `export --output <path>` verify full chain integrity before outputting or writing a `0600` JSON snapshot.
+
+## 7. Offline Secrets & IP Denylist Guard (`secrets_ip_guard.py` & `worm_guard.py --secrets-scan`)
+
+- Run `python3 -B secrets_ip_guard.py --dir <path> [--check-url <url>] [--ip-denylist <rules>] [--content-denylist <terms>] [--scorecard-ledger <path> --department <name>] [--audit-log <path>] [--json]` or `python3 -B worm_guard.py --repo <path> --ref HEAD --secrets-scan`.
+- Output & exit codes (`Observed`):
+  - Exit `0`: Clean (`Secrets & IP guard clean (<n> file(s) scanned, 0 findings).` or JSON `{ "clean": true, ... }`).
+  - Exit `1`: Secrets, tracked `.env`, symlink, oversized fail-closed file, content-denylist hit, or blocked URL/IP found (`Secrets & content denylist scan failed (<n> finding(s)).` / `Outbound URL/IP denylist check failed: <reason>`); matched secret values are redacted as `[REDACTED]`.
+  - Exit `2`: Malformed CLI flags, `< 3`-char content denylist rules, invalid IP/CIDR rules (`DenylistConfigError`), or audit/scorecard persistence failure (`Secrets & IP guard failed (<Exc>): ...`).
