@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Static, stdlib-only Git upload guard. Never imports or runs scanned files."""
 import argparse
+from dataclasses import dataclass
 import pathlib
 import re
 import struct
@@ -10,6 +11,52 @@ import sys
 FONT_EXTENSIONS = {'.woff', '.woff2', '.ttf', '.otf', '.eot'}
 CONFIG = re.compile(r'(?:tailwind|postcss|vite|next|webpack|babel|eslint).*config\.[cm]?[jt]s$', re.I)
 TEXT_EXTENSIONS = {'.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.py', '.sh', '.ps1', '.json', '.yml', '.yaml'}
+
+DEFAULT_MAX_COMMITS = 5000
+DEFAULT_MAX_BLOBS = 50000
+DEFAULT_MAX_BLOB_BYTES = 25 * 1024 * 1024
+DEFAULT_MAX_TOTAL_BYTES = 256 * 1024 * 1024
+DEFAULT_MAX_REF_LINES = 1000
+
+
+class QuotaExceededError(ValueError):
+    """Raised fail-closed when a repository scan exceeds configured resource limits."""
+
+
+def _require_positive_int(value, label):
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f'{label} must be a positive integer')
+    return value
+
+
+@dataclass(frozen=True)
+class ScanQuota:
+    """Resource-abuse limits enforced before reading untrusted Git objects."""
+
+    max_commits: int = DEFAULT_MAX_COMMITS
+    max_blobs: int = DEFAULT_MAX_BLOBS
+    max_blob_bytes: int = DEFAULT_MAX_BLOB_BYTES
+    max_total_bytes: int = DEFAULT_MAX_TOTAL_BYTES
+    max_ref_lines: int = DEFAULT_MAX_REF_LINES
+
+    def __post_init__(self):
+        _require_positive_int(self.max_commits, 'max_commits')
+        _require_positive_int(self.max_blobs, 'max_blobs')
+        _require_positive_int(self.max_blob_bytes, 'max_blob_bytes')
+        _require_positive_int(self.max_total_bytes, 'max_total_bytes')
+        _require_positive_int(self.max_ref_lines, 'max_ref_lines')
+
+
+def parse_positive_int(raw):
+    """Argparse type parser requiring a positive integer >= 1."""
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f'expected positive integer, got {raw!r}') from exc
+    if value <= 0:
+        raise argparse.ArgumentTypeError(f'expected positive integer >= 1, got {raw!r}')
+    return value
+
 
 def font_error(data, ext):
     """Check container signature, declared size and directory bounds, not font rendering."""
@@ -70,35 +117,57 @@ def git(repo, *args):
 def commit(repo, ref):
     return git(repo, 'rev-parse', '--verify', '--end-of-options', ref + '^{commit}').decode().strip()
 
-def scan_commits(repo, commits):
+def scan_commits(repo, commits, quota=None):
+    limits = quota if quota is not None else ScanQuota()
+    unique_commits = set(commits)
+    if len(unique_commits) > limits.max_commits:
+        raise QuotaExceededError(f'Commit scan quota exceeded ({len(unique_commits)} > {limits.max_commits})')
     blobs = {}
-    for sha in set(commits):
+    for sha in unique_commits:
         for row in git(repo, 'ls-tree', '-rz', sha).split(b'\0'):
             if not row: continue
             meta, rawpath = row.split(b'\t', 1)
             mode, kind, oid = meta.decode().split()
             path = rawpath.decode('utf-8', 'replace')
-            if kind == 'blob': blobs.setdefault(oid, set()).add(path)
+            if kind == 'blob':
+                if oid not in blobs and len(blobs) >= limits.max_blobs:
+                    raise QuotaExceededError(f'Unique blob quota exceeded (> {limits.max_blobs})')
+                blobs.setdefault(oid, set()).add(path)
     proc = subprocess.Popen(['git', '-C', str(repo), 'cat-file', '--batch'], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     findings = []
+    total_bytes = 0
     try:
         for oid, paths in blobs.items():
             proc.stdin.write((oid + '\n').encode()); proc.stdin.flush()
             header = proc.stdout.readline().split()
             if len(header) != 3 or header[1] != b'blob': raise ValueError('Cannot read Git blob')
-            size = int(header[2]); data = proc.stdout.read(size)
+            size = int(header[2])
+            if size > limits.max_blob_bytes:
+                raise QuotaExceededError(f'Blob size quota exceeded ({size} > {limits.max_blob_bytes})')
+            total_bytes += size
+            if total_bytes > limits.max_total_bytes:
+                raise QuotaExceededError(f'Total scanned bytes quota exceeded ({total_bytes} > {limits.max_total_bytes})')
+            data = proc.stdout.read(size)
             if len(data) != size or proc.stdout.read(1) != b'\n': raise ValueError('Truncated Git blob')
             for path in sorted(paths):
                 for rule in inspect(path, data, oid): findings.append((path, oid, rule))
     finally:
-        proc.stdin.close(); proc.stdout.close(); proc.wait()
+        for stream in (proc.stdin, proc.stdout):
+            if stream and not stream.closed:
+                stream.close()
+        proc.wait()
     if proc.returncode: raise ValueError('Git object reader failed')
     return findings, len(blobs)
 
-def outgoing(repo, lines):
+def outgoing(repo, lines, quota=None):
+    limits = quota if quota is not None else ScanQuota()
     commits = set()
+    ref_count = 0
     for line in lines:
         if not line.strip(): continue
+        ref_count += 1
+        if ref_count > limits.max_ref_lines:
+            raise QuotaExceededError(f'Pre-push ref quota exceeded ({ref_count} > {limits.max_ref_lines})')
         parts = line.split()
         if len(parts) != 4: raise ValueError('Malformed pre-push input')
         _, local, _, remote = parts
@@ -106,12 +175,17 @@ def outgoing(repo, lines):
             raise ValueError('Invalid object ID in pre-push input')
         if set(local) == {'0'}: continue  # branch deletion uploads no objects
         tip = commit(repo, local); commits.add(tip)
+        if len(commits) > limits.max_commits:
+            raise QuotaExceededError(f'Commit scan quota exceeded ({len(commits)} > {limits.max_commits})')
         args = ['rev-list', tip]
         if set(remote) != {'0'}:
             try: base = commit(repo, remote)
             except subprocess.CalledProcessError: base = None
             if base: args.append('^' + base)
-        commits.update(git(repo, *args).decode().splitlines())
+        for sha in git(repo, *args).decode().splitlines():
+            commits.add(sha)
+            if len(commits) > limits.max_commits:
+                raise QuotaExceededError(f'Commit scan quota exceeded ({len(commits)} > {limits.max_commits})')
     return commits
 
 def main(argv=None):
@@ -121,21 +195,39 @@ def main(argv=None):
     parser.add_argument('--all-refs', action='store_true', help='Scan local and fetched remote branch tips')
     parser.add_argument('--ref', default='HEAD')
     parser.add_argument('--base', help='Also scan all commits since this base')
+    parser.add_argument('--max-commits', type=parse_positive_int, default=DEFAULT_MAX_COMMITS)
+    parser.add_argument('--max-blobs', type=parse_positive_int, default=DEFAULT_MAX_BLOBS)
+    parser.add_argument('--max-blob-bytes', type=parse_positive_int, default=DEFAULT_MAX_BLOB_BYTES)
+    parser.add_argument('--max-total-bytes', type=parse_positive_int, default=DEFAULT_MAX_TOTAL_BYTES)
+    parser.add_argument('--max-ref-lines', type=parse_positive_int, default=DEFAULT_MAX_REF_LINES)
     args = parser.parse_args(argv)
     if args.all_refs and (args.pre_push or args.base):
         parser.error('--all-refs cannot be combined with --pre-push or --base')
     try:
-        if args.pre_push: commits = outgoing(args.repo, sys.stdin)
+        quota = ScanQuota(
+            max_commits=args.max_commits,
+            max_blobs=args.max_blobs,
+            max_blob_bytes=args.max_blob_bytes,
+            max_total_bytes=args.max_total_bytes,
+            max_ref_lines=args.max_ref_lines,
+        )
+        if args.pre_push:
+            commits = outgoing(args.repo, sys.stdin, quota=quota)
         elif args.all_refs:
             refs = git(args.repo, 'for-each-ref', '--format=%(refname)', 'refs/heads', 'refs/remotes').decode().splitlines()
+            if len(refs) > quota.max_ref_lines:
+                raise QuotaExceededError(f'Ref scan quota exceeded ({len(refs)} > {quota.max_ref_lines})')
             commits = {commit(args.repo, ref) for ref in refs}
             if not commits: raise ValueError('No branch tips to inspect')
         else:
             tip = commit(args.repo, args.ref); commits = {tip}
             if args.base:
                 base = commit(args.repo, args.base)
-                commits.update(git(args.repo, 'rev-list', tip, '^' + base).decode().splitlines())
-        findings, count = scan_commits(args.repo, commits)
+                for sha in git(args.repo, 'rev-list', tip, '^' + base).decode().splitlines():
+                    commits.add(sha)
+                    if len(commits) > quota.max_commits:
+                        raise QuotaExceededError(f'Commit scan quota exceeded ({len(commits)} > {quota.max_commits})')
+        findings, count = scan_commits(args.repo, commits, quota=quota)
         for path, oid, rule in findings:
             print('BLOCK ' + repr(path) + ': ' + rule)
         print(f'Worm guard: {len(commits)} commit(s), {count} unique blobs, {len(findings)} finding(s).')
