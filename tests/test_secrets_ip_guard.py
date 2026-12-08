@@ -73,6 +73,7 @@ class SecretsAndIpDenylistTests(unittest.TestCase):
     def test_outbound_url_ssrf_ip_denylist_and_dns_rebinding_fail_closed(self) -> None:
         for url in (
             'http://example.com/hook', 'https://' + 'user:pass' + '@example.com/hook', 'https://example.com/hook?api_key=abc',
+            'https://example.com/hook?%61pi_key=abc', 'https://example.com/hook?api%5Fkey=abc', 'https://example.com/hook?%2574oken=abc',
             'https://127.0.0.1/webhook', 'https://[::1]/webhook', 'https://[::ffff:169.254.169.254]/latest/meta-data/',
             'https://169.254.169.254/latest/meta-data/', 'https://10.0.0.1/internal', 'https://100.64.0.1/cgnat',
             'https://[fd00::1]/ula', 'https://2130706433/decimal-loopback', 'https://metadata.google.internal/computeMetadata',
@@ -81,9 +82,15 @@ class SecretsAndIpDenylistTests(unittest.TestCase):
             res = sec.validate_outbound_url(url)
             self.assertFalse(res['allowed'], f'Expected {url} to be blocked, got {res}')
 
-        self.assertTrue(sec.validate_outbound_url('https://hooks.example.com/notify')['allowed'])
-        self.assertFalse(sec.validate_outbound_url('https://hooks.example.com/notify', extra_denylist='*.example.com')['allowed'])
-        self.assertFalse(sec.validate_outbound_url('https://hooks.example.com/notify', resolver=lambda _host: ['10.20.30.40'])['allowed'])
+        unverified = sec.validate_outbound_url('https://hooks.example.com/notify')
+        self.assertFalse(unverified['allowed'])
+        self.assertEqual(unverified['code'], 'DNS_RESOLVER_REQUIRED')
+
+        self.assertTrue(sec.validate_outbound_url('https://93.184.216.34/notify')['allowed'])
+        self.assertFalse(sec.validate_outbound_url('https://hooks.example.com/notify', extra_denylist='*.example.com', resolver=lambda _host: ['93.184.216.34'])['allowed'])
+        for rebind_ip in ('169.254.169.254', '10.20.30.40', '127.0.0.1', '::1'):
+            self.assertFalse(sec.validate_outbound_url('https://hooks.example.com/notify', resolver=lambda _host, ip=rebind_ip: [ip])['allowed'])
+        self.assertEqual(sec.validate_outbound_url('https://hooks.example.com/notify', resolver=lambda _host: (_ for _ in ()).throw(OSError('offline')))['code'], 'DNS_RESOLUTION_FAILED')
         self.assertTrue(sec.validate_outbound_url('https://hooks.example.com/notify', resolver=lambda _host: ['93.184.216.34'])['allowed'])
 
         rc_bad_cidr, _, err_cidr = _invoke(sec.main, ['--check-url', 'https://hooks.example.com/notify', '--ip-denylist', '10.0.0.0/99'])
@@ -103,7 +110,9 @@ class SecretsAndIpDenylistTests(unittest.TestCase):
             subprocess.run(['git', '-C', str(repo), 'commit', '-q', '-m', 'init'], check=True)
 
             ledger, audit_log = root / 'scorecard.json', root / 'audit.jsonl'
-            rc_ok, _, err_ok = _invoke(sec.main, ['--dir', str(repo), '--check-url', 'https://hooks.example.com/alert', '--scorecard-ledger', str(ledger), '--department', 'security', '--audit-log', str(audit_log), '--json'])
+            rc_unres, _, _ = _invoke(sec.main, ['--check-url', 'https://hooks.example.com/alert', '--json'])
+            self.assertEqual(rc_unres, 1)
+            rc_ok, _, err_ok = _invoke(sec.main, ['--dir', str(repo), '--check-url', 'https://hooks.example.com/alert', '--resolved-ip', '93.184.216.34', '--scorecard-ledger', str(ledger), '--department', 'security', '--audit-log', str(audit_log), '--json'])
             self.assertEqual(rc_ok, 0, err_ok)
             self.assertEqual(audit_trail.verify_audit_trail(audit_log)['entryCount'], 1)
             self.assertEqual(scorecard_monitor.build_department_scorecard(scorecard_monitor.load_scorecard_ledger(ledger))['status'], 'GREEN')

@@ -201,6 +201,35 @@ def _parse_ipv4_numeric_shorthand(host: str) -> ipaddress.IPv4Address | None:
     return None
 
 
+_PERCENT_HEX_RE = re.compile(r'%([0-9a-fA-F]{2})')
+
+
+def _unquote_plus_offline(raw: str) -> str:
+    """Percent-decode a query token offline without importing urllib."""
+    text = raw.replace('+', ' ')
+    out = bytearray()
+    pos = 0
+    for match in _PERCENT_HEX_RE.finditer(text):
+        if match.start() > pos:
+            out.extend(text[pos:match.start()].encode('utf-8', errors='replace'))
+        out.append(int(match.group(1), 16))
+        pos = match.end()
+    if pos < len(text):
+        out.extend(text[pos:].encode('utf-8', errors='replace'))
+    return out.decode('utf-8', errors='replace')
+
+
+def _normalize_query_key(raw_key: str) -> str:
+    """Iteratively percent-decode and normalize a query parameter key."""
+    key = raw_key
+    for _ in range(4):
+        decoded = _unquote_plus_offline(key)
+        if decoded == key:
+            break
+        key = decoded
+    return key.strip().lower()
+
+
 def validate_outbound_url(
     raw_url: object,
     *,
@@ -245,7 +274,7 @@ def validate_outbound_url(
         return {'allowed': False, 'code': 'MISSING_HOST', 'reason': 'URL host cannot be empty'}
     if '?' in path_and_query:
         for pair in path_and_query.split('?', 1)[1].split('&'):
-            if pair and pair.split('=', 1)[0].strip().lower() in SECRET_QUERY_KEYS:
+            if pair and _normalize_query_key(pair.split('=', 1)[0]) in SECRET_QUERY_KEYS:
                 return {'allowed': False, 'code': 'SECRET_QUERY_PARAM', 'reason': 'Sensitive query parameter rejected'}
     if host in BLOCKED_HOSTNAMES or any(host.endswith(suf) for suf in BLOCKED_HOST_SUFFIXES):
         return {'allowed': False, 'code': 'BLOCKED_INTERNAL_HOST', 'reason': f'Internal hostname blocked: {host}'}
@@ -268,17 +297,23 @@ def validate_outbound_url(
         return {'allowed': False, 'code': 'INVALID_HOST', 'reason': f'Invalid hostname syntax: {host!r}'}
     if '.' not in host:
         return {'allowed': False, 'code': 'SINGLE_LABEL_HOST', 'reason': f'Unqualified internal host blocked: {host}'}
-    if resolver is not None:
-        try:
-            resolved_ips = list(resolver(host))
-        except Exception as exc:
-            return {'allowed': False, 'code': 'DNS_RESOLUTION_FAILED', 'reason': f'DNS lookup failed for {host}: {type(exc).__name__}'}
-        if not resolved_ips:
-            return {'allowed': False, 'code': 'DNS_EMPTY', 'reason': f'DNS returned zero addresses for {host}'}
-        for ip_item in resolved_ips:
-            allowed_ip, code, reason = check_ip_address(str(ip_item), extra_nets=extra_nets)
-            if not allowed_ip:
-                return {'allowed': False, 'code': code, 'reason': f'DNS rebinding/denylist check failed for {host}: {reason}', 'host': host}
+    if resolver is None:
+        return {
+            'allowed': False,
+            'code': 'DNS_RESOLVER_REQUIRED',
+            'reason': f'Offline SSRF guard refuses unverified hostname {host} without a DNS resolver or --resolved-ip',
+            'host': host,
+        }
+    try:
+        resolved_ips = list(resolver(host))
+    except Exception as exc:
+        return {'allowed': False, 'code': 'DNS_RESOLUTION_FAILED', 'reason': f'DNS lookup failed for {host}: {type(exc).__name__}'}
+    if not resolved_ips:
+        return {'allowed': False, 'code': 'DNS_EMPTY', 'reason': f'DNS returned zero addresses for {host}'}
+    for ip_item in resolved_ips:
+        allowed_ip, code, reason = check_ip_address(str(ip_item), extra_nets=extra_nets)
+        if not allowed_ip:
+            return {'allowed': False, 'code': code, 'reason': f'DNS rebinding/denylist check failed for {host}: {reason}', 'host': host}
     return {'allowed': True, 'code': 'OK', 'reason': 'Outbound URL passed SSRF & denylist checks', 'host': host}
 
 
@@ -377,6 +412,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description='Offline Secrets & IP Denylist Guard.')
     parser.add_argument('--dir', help='Directory tree to scan for secrets, .env leaks, and content denylist rules')
     parser.add_argument('--check-url', help='Validate an outbound URL against HTTPS, credential, SSRF, and IP denylist rules')
+    parser.add_argument('--resolved-ip', action='append', default=[], help='Pre-resolved IP address(es) for offline hostname SSRF verification (repeatable or comma-separated)')
     parser.add_argument('--allow-http', action='store_true', help='Permit http:// alongside https:// when checking URLs')
     parser.add_argument('--ip-denylist', default=os.environ.get('FONT_WORM_GUARD_IP_DENYLIST', ''), help='Extra comma-separated IP/CIDR/host rules')
     parser.add_argument('--content-denylist', default=os.environ.get('FONT_WORM_GUARD_CONTENT_DENYLIST', ''), help='Extra comma-separated terms (>=3 chars)')
@@ -394,7 +430,9 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     try:
         dir_report = scan_directory(args.dir, content_denylist=args.content_denylist, max_file_bytes=args.max_file_bytes) if args.dir else None
-        url_report = validate_outbound_url(args.check_url, allow_http=args.allow_http, extra_denylist=args.ip_denylist) if args.check_url else None
+        cli_resolved_ips = [ip.strip() for raw in args.resolved_ip for ip in raw.split(',') if ip.strip()]
+        cli_resolver = (lambda _host: cli_resolved_ips) if cli_resolved_ips else None
+        url_report = validate_outbound_url(args.check_url, allow_http=args.allow_http, extra_denylist=args.ip_denylist, resolver=cli_resolver) if args.check_url else None
     except (OSError, ValueError) as exc:
         print(f'Secrets & IP guard failed ({type(exc).__name__}): {redact_secret_values(str(exc))}', file=sys.stderr)
         return 2
