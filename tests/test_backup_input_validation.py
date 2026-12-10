@@ -12,7 +12,10 @@ import tempfile
 import unittest
 
 import install_worm_guard as installer
-from _backup_fixtures import _init_repo
+try:
+    from tests._backup_fixtures import _init_repo
+except ModuleNotFoundError:  # unittest discover -s tests puts tests/ itself on sys.path
+    from _backup_fixtures import _init_repo
 
 
 class BackupInputValidationTests(unittest.TestCase):

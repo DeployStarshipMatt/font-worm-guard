@@ -3,13 +3,15 @@ import io
 import os
 import pathlib
 import stat
-import sys
 import tempfile
 import unittest
 from unittest import mock
 
 import install_worm_guard as installer
-from _backup_fixtures import _init_repo
+try:
+    from tests._backup_fixtures import _init_repo
+except ModuleNotFoundError:  # unittest discover -s tests puts tests/ itself on sys.path
+    from _backup_fixtures import _init_repo
 
 
 class HookBackupRecoveryTests(unittest.TestCase):
