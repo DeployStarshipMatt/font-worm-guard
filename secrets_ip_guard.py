@@ -254,42 +254,15 @@ def validate_outbound_url(
         return {'allowed': False, 'code': 'MISSING_HOST', 'reason': 'URL host cannot be empty'}
     if '@' in authority:
         return {'allowed': False, 'code': 'EMBEDDED_CREDENTIALS', 'reason': 'URL must not contain embedded userinfo credentials'}
-    if authority.startswith('['):
-        if ']' not in authority:
-            return {'allowed': False, 'code': 'INVALID_HOST', 'reason': 'Unclosed IPv6 host bracket'}
-        bracket_end = authority.index(']')
-        host_raw = authority[1:bracket_end]
-        rest = authority[bracket_end + 1:]
-        if rest and (not rest.startswith(':') or not _PORT_RE.fullmatch(rest[1:]) or not (1 <= int(rest[1:]) <= 65535)):
-            return {'allowed': False, 'code': 'INVALID_PORT', 'reason': 'Invalid TCP port'}
-    else:
-        if authority.count(':') > 1:
-            return {'allowed': False, 'code': 'INVALID_HOST', 'reason': 'Bare IPv6 literal must be bracketed'}
-        if ':' in authority:
-            host_raw, port_raw = authority.split(':', 1)
-            if not _PORT_RE.fullmatch(port_raw) or not (1 <= int(port_raw) <= 65535):
-                return {'allowed': False, 'code': 'INVALID_PORT', 'reason': 'Invalid TCP port'}
-        else:
-            host_raw = authority
+    host_raw, refusal = _split_authority_host(authority)
+    if refusal is not None:
+        return refusal
     host = host_raw.strip().lower().rstrip('.')
     if not host:
         return {'allowed': False, 'code': 'MISSING_HOST', 'reason': 'URL host cannot be empty'}
-    if '?' in path_and_query:
-        for pair in path_and_query.split('?', 1)[1].split('&'):
-            if not pair:
-                continue
-            norm_key = _normalize_query_key(pair.split('=', 1)[0])
-            if norm_key is None:
-                return {'allowed': False, 'code': 'AMBIGUOUS_QUERY_PARAM', 'reason': 'Over-encoded query parameter key rejected fail-closed'}
-            if norm_key in SECRET_QUERY_KEYS:
-                return {'allowed': False, 'code': 'SECRET_QUERY_PARAM', 'reason': 'Sensitive query parameter rejected'}
-    if host in BLOCKED_HOSTNAMES or any(host.endswith(suf) for suf in BLOCKED_HOST_SUFFIXES):
-        return {'allowed': False, 'code': 'BLOCKED_INTERNAL_HOST', 'reason': f'Internal hostname blocked: {host}'}
-    if host in exact_hosts:
-        return {'allowed': False, 'code': 'DENYLIST_HOST_MATCH', 'reason': f'Hostname matched denylist rule: {host}'}
-    for suf in wildcard_suffixes:
-        if host == suf.lstrip('.') or host.endswith(suf):
-            return {'allowed': False, 'code': 'DENYLIST_WILDCARD_MATCH', 'reason': f'Hostname matched denylist suffix *{suf}'}
+    refusal = _check_query_keys(path_and_query) or _check_host_denylist(host, exact_hosts, wildcard_suffixes)
+    if refusal is not None:
+        return refusal
     try:
         ipaddress.ip_address(host.split('%', 1)[0])
         allowed_ip, code, reason = check_ip_address(host, extra_nets=extra_nets)
@@ -304,6 +277,62 @@ def validate_outbound_url(
         return {'allowed': False, 'code': 'INVALID_HOST', 'reason': f'Invalid hostname syntax: {host!r}'}
     if '.' not in host:
         return {'allowed': False, 'code': 'SINGLE_LABEL_HOST', 'reason': f'Unqualified internal host blocked: {host}'}
+    return _check_resolved_host(host, resolver, extra_nets)
+
+
+def _split_authority_host(authority: str) -> tuple[str, dict[str, object] | None]:
+    """(raw host, refusal or None) from a URL authority, validating IPv6 brackets and the port."""
+    if authority.startswith('['):
+        if ']' not in authority:
+            return '', {'allowed': False, 'code': 'INVALID_HOST', 'reason': 'Unclosed IPv6 host bracket'}
+        bracket_end = authority.index(']')
+        rest = authority[bracket_end + 1:]
+        if rest and (not rest.startswith(':') or not _valid_port(rest[1:])):
+            return '', {'allowed': False, 'code': 'INVALID_PORT', 'reason': 'Invalid TCP port'}
+        return authority[1:bracket_end], None
+    if authority.count(':') > 1:
+        return '', {'allowed': False, 'code': 'INVALID_HOST', 'reason': 'Bare IPv6 literal must be bracketed'}
+    if ':' in authority:
+        host_raw, port_raw = authority.split(':', 1)
+        if not _valid_port(port_raw):
+            return '', {'allowed': False, 'code': 'INVALID_PORT', 'reason': 'Invalid TCP port'}
+        return host_raw, None
+    return authority, None
+
+
+def _valid_port(port_raw: str) -> bool:
+    return bool(_PORT_RE.fullmatch(port_raw)) and 1 <= int(port_raw) <= 65535
+
+
+def _check_query_keys(path_and_query: str) -> dict[str, object] | None:
+    """Refuse a query string carrying a secret-named or over-encoded parameter key."""
+    if '?' not in path_and_query:
+        return None
+    for pair in path_and_query.split('?', 1)[1].split('&'):
+        if not pair:
+            continue
+        norm_key = _normalize_query_key(pair.split('=', 1)[0])
+        if norm_key is None:
+            return {'allowed': False, 'code': 'AMBIGUOUS_QUERY_PARAM', 'reason': 'Over-encoded query parameter key rejected fail-closed'}
+        if norm_key in SECRET_QUERY_KEYS:
+            return {'allowed': False, 'code': 'SECRET_QUERY_PARAM', 'reason': 'Sensitive query parameter rejected'}
+    return None
+
+
+def _check_host_denylist(host: str, exact_hosts: Iterable[str], wildcard_suffixes: Iterable[str]) -> dict[str, object] | None:
+    """Refuse built-in internal hostnames and the caller's exact/wildcard host rules."""
+    if host in BLOCKED_HOSTNAMES or any(host.endswith(suf) for suf in BLOCKED_HOST_SUFFIXES):
+        return {'allowed': False, 'code': 'BLOCKED_INTERNAL_HOST', 'reason': f'Internal hostname blocked: {host}'}
+    if host in exact_hosts:
+        return {'allowed': False, 'code': 'DENYLIST_HOST_MATCH', 'reason': f'Hostname matched denylist rule: {host}'}
+    for suf in wildcard_suffixes:
+        if host == suf.lstrip('.') or host.endswith(suf):
+            return {'allowed': False, 'code': 'DENYLIST_WILDCARD_MATCH', 'reason': f'Hostname matched denylist suffix *{suf}'}
+    return None
+
+
+def _check_resolved_host(host: str, resolver: Callable[[str], Sequence[str]] | None, extra_nets) -> dict[str, object]:
+    """Fail closed without a resolver; otherwise every resolved address must pass the IP checks (anti-rebinding)."""
     if resolver is None:
         return {
             'allowed': False,
@@ -452,6 +481,14 @@ def main(argv: list[str] | None = None) -> int:
     findings_count = (len(dir_report['findings']) if dir_report is not None else 0) + (1 if url_report is not None and not url_report['allowed'] else 0)
     files_scanned = int(dir_report['filesScanned']) if dir_report is not None else 0
     exit_code = 0 if clean else 1
+    if not _persist_scan_records(args, clean=clean, files_scanned=files_scanned, findings_count=findings_count, exit_code=exit_code):
+        return 2
+    _print_report(args, payload, dir_report, url_report, clean=clean, files_scanned=files_scanned)
+    return exit_code
+
+
+def _persist_scan_records(args: argparse.Namespace, *, clean: bool, files_scanned: int, findings_count: int, exit_code: int) -> bool:
+    """Write the optional scorecard ledger and audit-log entries; False (after a stderr line) on a write failure."""
     if args.scorecard_ledger is not None:
         try:
             import scorecard_monitor
@@ -460,14 +497,18 @@ def main(argv: list[str] | None = None) -> int:
             scorecard_monitor.record_scan_event(args.scorecard_ledger, ev, strict_permissions=True)
         except (OSError, ValueError) as exc:
             print(f'Secrets & IP guard scorecard persistence failed ({type(exc).__name__}).', file=sys.stderr)
-            return 2
+            return False
     if args.audit_log is not None:
         try:
             import audit_trail
             audit_trail.record_audit_event(args.audit_log, action='security.secrets_ip_scan', outcome='ALLOWED' if clean else 'BLOCKED', actor=args.actor, resource=str(args.dir or args.check_url), reason=f'Secrets & IP guard scanned {files_scanned} file(s), {findings_count} finding(s)', details={'filesScanned': files_scanned, 'findings': findings_count, 'clean': clean}, strict_permissions=True)
         except (OSError, ValueError) as exc:
             print(f'Secrets & IP guard audit persistence failed ({type(exc).__name__}).', file=sys.stderr)
-            return 2
+            return False
+    return True
+
+
+def _print_report(args: argparse.Namespace, payload: dict[str, object], dir_report, url_report, *, clean: bool, files_scanned: int) -> None:
     if args.json:
         print(json.dumps(payload, indent=2, ensure_ascii=True))
     elif clean:
@@ -477,7 +518,6 @@ def main(argv: list[str] | None = None) -> int:
             print(f'Secrets & content denylist scan failed ({len(dir_report["findings"])} finding(s)).', file=sys.stderr)
         if url_report is not None and not url_report['allowed']:
             print(f'Outbound URL/IP denylist check failed: {url_report["reason"]}', file=sys.stderr)
-    return exit_code
 
 
 if __name__ == '__main__':
