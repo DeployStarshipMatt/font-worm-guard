@@ -52,6 +52,18 @@ class RoleMatrixTests(unittest.TestCase):
         with self.assertRaises(worm_guard.AccessDeniedError):
             rbac_policy.authorize_action(members, None, 'backup.list')
 
+    def test_authorize_action_rejects_malformed_inputs_as_policy_errors(self):
+        # Malformed members, roles, or actions are configuration errors, never raw KeyError/TypeError.
+        for members in (None, [], 'alice=admin', [('alice', 'admin')]):
+            with self.subTest(members=members), self.assertRaises(rbac_policy.RolePolicyError):
+                rbac_policy.authorize_action(members, 'alice', 'backup.list')
+        for role in ('root', None, ['admin'], 1, {'admin': True}):
+            with self.subTest(role=role), self.assertRaises(rbac_policy.RolePolicyError):
+                rbac_policy.authorize_action({'alice': role}, 'alice', 'backup.list')
+        for action in (None, ['backup.list'], 7):
+            with self.subTest(action=action), self.assertRaises(rbac_policy.RolePolicyError):
+                rbac_policy.authorize_action({'alice': 'admin'}, 'alice', action)
+
 
 class PolicyParsingTests(unittest.TestCase):
     def test_rejects_malformed_policies(self):
@@ -104,6 +116,9 @@ class PolicyParsingTests(unittest.TestCase):
                     rbac_policy.load_role_policy(value)
             with self.assertRaisesRegex(rbac_policy.RolePolicyError, 'regular file'):
                 rbac_policy.load_role_policy(tmp)
+            for value in ('roles\x00.json', pathlib.PurePosixPath('a\x00b')):
+                with self.subTest(value=value), self.assertRaisesRegex(rbac_policy.RolePolicyError, 'NUL'):
+                    rbac_policy.load_role_policy(value)
 
     @unittest.skipIf(os.name == 'nt', 'POSIX permission bits')
     def test_load_rejects_writable_by_others_and_symlinks(self):
@@ -175,6 +190,53 @@ class RoleCheckCliTests(unittest.TestCase):
         self.assertEqual(rc, 2)
         self.assertIn(rbac_policy.POLICY_ENV, err)
 
+    def _assert_refused(self, result, needle):
+        rc, out, err = result
+        self.assertEqual(rc, 2, (out, err))
+        self.assertEqual(out, '', 'load/lookup errors must not print a DENIED decision')
+        self.assertIn('Role check refused', err)
+        self.assertIn(needle, err)
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX permission bits and symlinks')
+    def test_check_unsafe_policy_files_exit_2_not_denied(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = _write_policy(tmp, {'alice': 'admin'})
+            link = pathlib.Path(tmp) / 'link.json'
+            link.symlink_to(path)
+            self._assert_refused(self._run(['check', '--policy', str(link), '--action', 'backup.list', '--user', 'alice']), 'symlinked')
+            for mode, needle in ((0o620, 'group-writable'), (0o602, 'world-writable')):
+                os.chmod(path, mode)
+                with self.subTest(mode=oct(mode)):
+                    self._assert_refused(self._run(['check', '--policy', str(path), '--action', 'backup.list', '--user', 'alice']), needle)
+
+    def test_check_os_account_lookup_failure_exits_2(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = _write_policy(tmp, {'alice': 'admin'})
+            target = 'os.getlogin' if os.name == 'nt' else 'pwd.getpwuid'
+            with mock.patch(target, side_effect=KeyError('no account')):
+                self._assert_refused(self._run(['check', '--policy', str(path), '--action', 'backup.list']), 'operating system account')
+
+    def test_check_explicit_empty_or_nul_policy_never_falls_back_to_environment(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = _write_policy(tmp, {'alice': 'admin'})
+            env = {rbac_policy.POLICY_ENV: str(path)}
+            self._assert_refused(self._run(['check', '--policy', '', '--action', 'backup.list', '--user', 'alice'], env=env), 'non-empty')
+            self._assert_refused(self._run(['check', '--policy', '   ', '--action', 'backup.list', '--user', 'alice'], env=env), 'non-empty')
+            self._assert_refused(self._run(['check', '--policy', 'roles\x00.json', '--action', 'backup.list', '--user', 'alice'], env=env), 'NUL')
+
+    def test_check_unknown_account_is_a_denial_not_an_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = _write_policy(tmp, {'alice': 'admin'})
+            rc, out, err = self._run(['check', '--policy', str(path), '--action', 'backup.list', '--user', 'mallory'])
+            self.assertEqual((rc, err), (1, ''))
+            self.assertEqual(json.loads(out)['decision'], 'DENIED')
+
+    def test_check_malformed_in_memory_policy_exits_2(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = _write_policy(tmp, {'alice': 'admin'})
+            with mock.patch.object(rbac_policy, 'load_role_policy', return_value={'alice': 'root'}):
+                self._assert_refused(self._run(['check', '--policy', str(path), '--action', 'backup.list', '--user', 'alice']), 'invalid role')
+
 
 class InstallerRolePolicyTests(unittest.TestCase):
     def _main(self, argv, user):
@@ -218,6 +280,79 @@ class InstallerRolePolicyTests(unittest.TestCase):
             self.assertTrue(all('AccessDeniedError' in e.get('reason', '') for e in denied))
             allowed_actors = {e.get('actor') for e in events if e.get('outcome') == 'ALLOWED'}
             self.assertEqual(allowed_actors, {'alice', 'bob'})
+
+    def _denied_actors(self, audit_log):
+        self.assertEqual(audit_trail.verify_audit_trail(audit_log)['status'], 'VALID')
+        events = [json.loads(line) for line in audit_log.read_text(encoding='utf-8').splitlines() if line.strip()]
+        return [e.get('actor') for e in events if e.get('outcome') == 'DENIED']
+
+    def test_denied_audit_actor_is_the_os_account_never_the_claimed_label(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            repo = root / 'repo'
+            repo.mkdir()
+            _init_repo(repo)
+            policy = _write_policy(root, {'alice': 'admin', 'bob': 'viewer'})
+            audit_log = root / 'audit.jsonl'
+            base = [str(repo), '--restore', '--role-policy', str(policy), '--audit-log', str(audit_log)]
+            for extra in ([], ['--actor', 'alice'], ['--actor', ''], ['--actor', '   '], ['--actor', 'al\nice']):
+                with self.subTest(extra=extra):
+                    before = len(self._denied_actors(audit_log)) if audit_log.exists() else 0
+                    rc, _ = self._main(base + extra, 'bob')
+                    self.assertEqual(rc, 2)
+                    actors = self._denied_actors(audit_log)
+                    self.assertEqual(len(actors), before + 1, 'every denial must be audited')
+                    self.assertEqual(actors[-1], 'bob')
+            self.assertNotIn('alice', self._denied_actors(audit_log))
+            self.assertNotIn('installer', self._denied_actors(audit_log))
+
+    def test_denied_audit_actor_is_sentinel_when_os_account_is_unknown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            repo = root / 'repo'
+            repo.mkdir()
+            _init_repo(repo)
+            policy = _write_policy(root, {'alice': 'admin'})
+            audit_log = root / 'audit.jsonl'
+            err = io.StringIO()
+            failure = worm_guard.AccessDeniedError('Cannot determine the operating system account for role authorization')
+            with mock.patch.object(rbac_policy, 'authenticated_os_user', side_effect=failure), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                rc = installer.main([str(repo), '--restore', '--actor', 'alice', '--role-policy', str(policy), '--audit-log', str(audit_log)])
+            self.assertEqual(rc, 2)
+            self.assertIn('operating system account', err.getvalue())
+            self.assertEqual(self._denied_actors(audit_log), [rbac_policy.UNAUTHENTICATED_ACTOR])
+
+    def test_denied_audit_actor_is_os_account_when_policy_itself_is_unusable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            repo = root / 'repo'
+            repo.mkdir()
+            _init_repo(repo)
+            audit_log = root / 'audit.jsonl'
+            rc, _ = self._main([str(repo), '--actor', 'alice', '--role-policy', str(root / 'missing.json'), '--audit-log', str(audit_log)], 'bob')
+            self.assertEqual(rc, 2)
+            self.assertEqual(self._denied_actors(audit_log), ['bob'])
+
+    def test_unusable_actor_label_without_policy_is_refused_and_audited(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            repo = root / 'repo'
+            repo.mkdir()
+            _init_repo(repo)
+            audit_log = root / 'audit.jsonl'
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop(rbac_policy.POLICY_ENV, None)
+                for label in ('', '   ', 'a\x00b', 'x' * (audit_trail.MAX_ACTOR_LEN + 1), '__proto__'):
+                    with self.subTest(label=label):
+                        err = io.StringIO()
+                        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                            rc = installer.main([str(repo), '--actor', label, '--audit-log', str(audit_log)])
+                        self.assertEqual(rc, 2)
+                        self.assertIn('--actor must be', err.getvalue())
+                        self.assertNotIn('audit trail failed', err.getvalue())
+            self.assertFalse((repo / '.git' / 'hooks' / 'pre-push').exists())
+            self.assertEqual(self._denied_actors(audit_log), [installer.INVALID_ACTOR] * 5)
 
     def test_installer_reads_policy_from_environment_and_fails_closed_on_bad_policy(self):
         with tempfile.TemporaryDirectory() as tmp:

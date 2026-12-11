@@ -29,6 +29,8 @@ import sys
 from worm_guard import AccessDeniedError, verify_safe_permissions
 
 POLICY_ENV = 'FONT_WORM_GUARD_ROLE_POLICY'
+# Audit actor recorded when the operating system account cannot be determined.
+UNAUTHENTICATED_ACTOR = 'unauthenticated'
 POLICY_SCHEMA_VERSION = 1
 MAX_POLICY_BYTES = 64 * 1024
 
@@ -100,9 +102,14 @@ def _check_policy_file(path):
 
 def load_role_policy(path):
     """Read and validate a role policy file; return a ``{member: role}`` dict."""
-    if not isinstance(path, (str, os.PathLike)) or not str(path).strip():
+    if not isinstance(path, (str, os.PathLike)):
         raise RolePolicyError('role policy path must be a non-empty path')
-    policy_path = pathlib.Path(path)
+    text_path = os.fspath(path)
+    if not isinstance(text_path, str) or not text_path.strip():
+        raise RolePolicyError('role policy path must be a non-empty path')
+    if '\x00' in text_path:
+        raise RolePolicyError('role policy path must not contain NUL bytes')
+    policy_path = pathlib.Path(text_path)
     _check_policy_file(policy_path)
     raw = policy_path.read_bytes()
     if len(raw) > MAX_POLICY_BYTES:
@@ -134,25 +141,36 @@ def authenticated_os_user():
 
 
 def authorize_action(members, user, action):
-    """Return the member's role if it permits ``action``; otherwise raise ``AccessDeniedError``."""
-    if action not in KNOWN_ACTIONS:
+    """Return the member's role if it permits ``action``; otherwise raise ``AccessDeniedError``.
+
+    A malformed ``members`` mapping, role, or action raises ``RolePolicyError``
+    (a configuration error), never a raw ``KeyError``/``TypeError``.
+    """
+    if not isinstance(action, str) or action not in KNOWN_ACTIONS:
         raise RolePolicyError(f'unknown action: {action!r}')
+    if not isinstance(members, dict):
+        raise RolePolicyError('role policy members must be a mapping of account name to role')
     if not isinstance(user, str) or user not in members:
         raise AccessDeniedError(f'Account {user!r} has no role in the role policy')
     role = members[user]
+    if not isinstance(role, str) or role not in ROLE_ACTIONS:
+        raise RolePolicyError(f'invalid role for member {user!r}: {role!r} (expected one of {sorted(ROLE_ACTIONS)})')
     if action not in ROLE_ACTIONS[role]:
         raise AccessDeniedError(f'Role {role!r} of account {user!r} does not permit {action}')
     return role
 
 
-def enforce(policy_path, action, claimed_actor=None):
+def enforce(policy_path, action, claimed_actor=None, user=None):
     """Load the policy, authenticate the OS account, and authorize ``action``.
 
-    Returns ``(user, role)``. A ``claimed_actor`` that differs from the OS
-    account is refused so the audit trail cannot record a borrowed identity.
+    Returns ``(user, role)``. ``user`` may be passed when the caller already
+    resolved the OS account with :func:`authenticated_os_user`. A
+    ``claimed_actor`` that differs from the OS account is refused so the audit
+    trail cannot record a borrowed identity.
     """
     members = load_role_policy(policy_path)
-    user = authenticated_os_user()
+    if user is None:
+        user = authenticated_os_user()
     if claimed_actor is not None and claimed_actor != user:
         raise AccessDeniedError(f'--actor {claimed_actor!r} does not match the authenticated account {user!r}')
     role = authorize_action(members, user, action)
@@ -164,21 +182,31 @@ def _cmd_roles(_args):
     return 0
 
 
+def _refuse_check(error):
+    print(f'Role check refused ({type(error).__name__}): {error}', file=sys.stderr)
+    return 2
+
+
 def _cmd_check(args):
-    policy_path = args.policy or os.environ.get(POLICY_ENV)
-    if not policy_path:
+    # An explicit --policy (even an empty one) is never replaced by the environment.
+    policy_path = args.policy if args.policy is not None else (os.environ.get(POLICY_ENV) or None)
+    if policy_path is None:
         print('Role check refused: pass --policy or set ' + POLICY_ENV + '.', file=sys.stderr)
         return 2
+    # Exit 2: the policy or the account could not be trusted (load or lookup error).
     try:
         members = load_role_policy(policy_path)
         user = args.user if args.user is not None else authenticated_os_user()
+    except (ValueError, OSError) as error:
+        return _refuse_check(error)
+    # Exit 1: a trusted policy denies this account the action.
+    try:
         role = authorize_action(members, user, args.action)
+    except RolePolicyError as error:
+        return _refuse_check(error)
     except AccessDeniedError as error:
         print(json.dumps({'action': args.action, 'decision': 'DENIED', 'reason': str(error)}, sort_keys=True))
         return 1
-    except (ValueError, OSError) as error:
-        print(f'Role check refused ({type(error).__name__}): {error}', file=sys.stderr)
-        return 2
     print(json.dumps({'action': args.action, 'decision': 'ALLOWED', 'role': role, 'user': user}, sort_keys=True))
     return 0
 

@@ -640,6 +640,19 @@ printf '%s\\n' "$worm_guard_refs" | worm_guard_previous_hook "$@"
     return hook
 
 
+INVALID_ACTOR = 'invalid-actor'
+
+
+def _is_clean_actor_label(value):
+    """Return True when ``value`` is a usable audit actor label (non-empty, printable, bounded)."""
+    if not isinstance(value, str):
+        return False
+    cleaned = value.strip()
+    if not cleaned or len(cleaned) > audit_trail.MAX_ACTOR_LEN or cleaned in audit_trail.FORBIDDEN_JSON_KEYS:
+        return False
+    return not any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('repo', nargs='?', default='.', help='Target Git repository path (default: .)')
@@ -676,10 +689,21 @@ def main(argv=None):
         'backup.restore' if args.restore else
         'hook.install'
     )
+    if role_policy is not None:
+        # Under a role policy the audit actor is never the caller's claimed label: it is
+        # bound to the OS account up front (or a fixed sentinel if that lookup fails), so
+        # every DENIED event below records who actually ran the command.
+        args.actor = rbac_policy.UNAUTHENTICATED_ACTOR
     try:
         if role_policy is not None:
-            # Authorize before touching any repository state; the audit actor becomes the OS account.
-            args.actor, _role = rbac_policy.enforce(role_policy, action_name, claimed_actor=claimed_actor)
+            os_user = rbac_policy.authenticated_os_user()
+            args.actor = os_user
+            # Authorize before touching any repository state.
+            args.actor, _role = rbac_policy.enforce(role_policy, action_name, claimed_actor=claimed_actor, user=os_user)
+        elif claimed_actor is not None and not _is_clean_actor_label(claimed_actor):
+            # Keep the DENIED audit event recordable instead of dropping it on a bad label.
+            args.actor = INVALID_ACTOR
+            raise ValueError('--actor must be a non-empty label without control characters')
         if args.backup:
             result = create_backup(
                 args.repo,

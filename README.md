@@ -125,9 +125,13 @@ python rbac_policy.py check --policy /path/to/roles.json --action backup.restore
 `viewer` may list and verify snapshots; `operator` may also back up and install;
 `admin` may also restore. `FONT_WORM_GUARD_ROLE_POLICY` sets the policy path when
 `--role-policy` is omitted. The account is read from the operating system (not
-from `USER`/`LOGNAME`), the audit trail records that account, and an `--actor`
-that names someone else is refused. Unknown accounts, malformed or unsafe policy
-files, and unlisted actions exit `2` before any repository state changes. Without
+from `USER`/`LOGNAME`), the audit trail records that account (or
+`unauthenticated` if it cannot be read) even for refused commands, and an
+`--actor` that names someone else is refused. Unknown accounts, malformed or
+unsafe policy files, and unlisted actions exit `2` before any repository state
+changes. `rbac_policy.py check` exits `1` with a `DENIED` decision only when a
+valid policy refuses the account; an unsafe policy or failed account lookup
+exits `2`. Without
 a policy, behaviour is unchanged. This is a guardrail against mistakes by other
 accounts, not a sandbox: whoever can edit the policy file can grant any role.
 
