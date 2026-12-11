@@ -497,6 +497,10 @@ class TestProductionCallerAuditIntegration(unittest.TestCase):
             hook_path.write_bytes(custom_hook)
             scanner_path.write_bytes(b'# outdated-scanner\n')
             scanner_path.chmod(0o600)
+            # Windows keeps only the read-only flag, so compare against what the OS reports after chmod.
+            custom_scanner_mode = scanner_path.stat().st_mode & 0o777
+            if os.name == 'posix':
+                self.assertEqual(custom_scanner_mode, 0o600)
 
             with mock.patch.object(audit_trail, 'record_audit_event', side_effect=fail_on_hook_install):
                 with self.assertRaises(audit_trail.AuditPermissionError):
@@ -506,7 +510,7 @@ class TestProductionCallerAuditIntegration(unittest.TestCase):
             self.assertEqual(hook_path.stat().st_mode & 0o777, orig_hook_mode)
             self.assertEqual(backup_path.read_bytes(), orig_backup)
             self.assertEqual(scanner_path.read_bytes(), b'# outdated-scanner\n')
-            self.assertEqual(scanner_path.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(scanner_path.stat().st_mode & 0o777, custom_scanner_mode)
 
             # Take a verified snapshot of the good install, then mutate hook & fail restore_backup on audit write.
             hook_path.write_bytes(orig_hook)
