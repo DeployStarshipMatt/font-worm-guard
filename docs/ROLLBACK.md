@@ -45,6 +45,8 @@ Every `install`, `--backup`, `--verify-backup`, and `--restore` operation also a
 python audit_trail.py verify --log /path/to/target/.git/font-worm-guard-audit.jsonl --json
 ```
 
+When a role policy is active (`--role-policy <path>` or `FONT_WORM_GUARD_ROLE_POLICY`), `--restore` requires the `admin` role, `--backup` and install require `operator` or `admin`, and `--list-backups` / `--verify-backup` require any role. Check an account before an incident with `python rbac_policy.py check --policy <path> --action backup.restore`. If the policy itself is lost or broken, every installer action fails closed; restore the policy file (or omit `--role-policy` and unset the variable as the account that owns it) before rolling back.
+
 ## 3. Manual Target Repository Pre-Push Hook Rollback / Uninstall
 
 If an installed pre-push guard needs to be reverted manually in a target repository:

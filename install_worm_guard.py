@@ -14,6 +14,7 @@ import subprocess
 import sys
 
 import audit_trail
+import rbac_policy
 
 MARK = '# FONT_WORM_GUARD_V1'
 POSIX_SHELLS = {'sh', 'dash', 'ash'}
@@ -656,8 +657,16 @@ def main(argv=None):
         help=f'Maximum verified snapshots to retain (default: {DEFAULT_MAX_BACKUPS})',
     )
     parser.add_argument('--audit-log', help='Optional custom append-only JSONL audit trail path (default: <git-common-dir>/font-worm-guard-audit.jsonl)')
-    parser.add_argument('--actor', default='installer', help='Actor label recorded in the audit trail (default: installer)')
+    parser.add_argument('--actor', default=None, help='Actor label recorded in the audit trail (default: installer, or the OS account when a role policy is active)')
+    parser.add_argument(
+        '--role-policy',
+        default=None,
+        help=f'Optional role policy JSON that limits which OS accounts may run each action (or ${rbac_policy.POLICY_ENV})',
+    )
     args = parser.parse_args(argv)
+    claimed_actor = args.actor
+    args.actor = claimed_actor if claimed_actor is not None else 'installer'
+    role_policy = args.role_policy if args.role_policy is not None else (os.environ.get(rbac_policy.POLICY_ENV) or None)
     if args.snapshot is not None and not (args.verify_backup or args.restore):
         parser.error('--snapshot requires --verify-backup or --restore')
     action_name = (
@@ -668,6 +677,9 @@ def main(argv=None):
         'hook.install'
     )
     try:
+        if role_policy is not None:
+            # Authorize before touching any repository state; the audit actor becomes the OS account.
+            args.actor, _role = rbac_policy.enforce(role_policy, action_name, claimed_actor=claimed_actor)
         if args.backup:
             result = create_backup(
                 args.repo,

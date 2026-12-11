@@ -44,3 +44,11 @@
   - Exit `0`: Clean (`Secrets & IP guard clean (<n> file(s) scanned, 0 findings).` or JSON `{ "clean": true, ... }`).
   - Exit `1`: Secrets, tracked `.env`, symlink, oversized fail-closed file, content-denylist hit, or blocked URL/IP found (`Secrets & content denylist scan failed (<n> finding(s)).` / `Outbound URL/IP denylist check failed: <reason>`); matched secret values are redacted as `[REDACTED]`.
   - Exit `2`: Malformed CLI flags, `< 3`-char content denylist rules, invalid IP/CIDR rules (`DenylistConfigError`), or audit/scorecard persistence failure (`Secrets & IP guard failed (<Exc>): ...`).
+
+## 8. Optional Installer Role Policy (`rbac_policy.py` & `install_worm_guard.py --role-policy`)
+
+- Run `python3 -B rbac_policy.py roles` to print the role-to-action matrix, or `python3 -B rbac_policy.py check --policy <path> --action <action> [--user <account>]` to check one decision (`--policy` defaults to `FONT_WORM_GUARD_ROLE_POLICY`).
+- Actions: `backup.list`, `backup.verify` (`viewer`); plus `backup.create`, `hook.install` (`operator`); plus `backup.restore` (`admin`).
+- Output & exit codes (`Observed` in `tests/test_rbac_policy.py`):
+  - `check` exit `0`: JSON `{"decision": "ALLOWED", "role": ..., "user": ...}`; exit `1`: JSON `{"decision": "DENIED", "reason": ...}`; exit `2`: missing, symlinked, group/world-writable, oversized, non-UTF-8, duplicate-key, or schema-invalid policy, or no policy path given.
+  - `install_worm_guard.py --role-policy <path>` authorizes the effective OS account before any repository change, records that account as the audit actor, refuses an `--actor` naming a different account, and exits `2` (`Worm guard install refused: ...`) on any denial. With `--audit-log`, denials are appended as `DENIED` events.

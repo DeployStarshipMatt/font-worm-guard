@@ -106,6 +106,31 @@ They do not run malware.
 
 - An offline, stdlib-only Secrets & IP Denylist Guard (`secrets_ip_guard.py`, plus `worm_guard.py --secrets-scan` / `--content-denylist`) for scanning directories or committed Git blobs against high-confidence secrets, private key headers, tracked `.env` files (while permitting `.env.example`/`.env.sample`/`.env.template`), external symlinks, oversized fail-closed files, custom terms (`FONT_WORM_GUARD_CONTENT_DENYLIST`), and SSRF/IP/CIDR/hostname/numeric-shorthand denylists (`--check-url`, `FONT_WORM_GUARD_IP_DENYLIST`, optional `--audit-log` and `--scorecard-ledger` integration; see [monitoring contract](docs/MONITORING.md)).
 
+## Limit who may install or restore (optional)
+
+On a shared machine you can restrict installer actions by operating-system
+account with a small role policy file. Keep it owned by a different account and
+not group- or world-writable:
+
+```json
+{"version": 1, "members": {"alice": "admin", "build-bot": "operator", "bob": "viewer"}}
+```
+
+```sh
+python install_worm_guard.py /path/to/project --restore --role-policy /path/to/roles.json
+python rbac_policy.py roles
+python rbac_policy.py check --policy /path/to/roles.json --action backup.restore
+```
+
+`viewer` may list and verify snapshots; `operator` may also back up and install;
+`admin` may also restore. `FONT_WORM_GUARD_ROLE_POLICY` sets the policy path when
+`--role-policy` is omitted. The account is read from the operating system (not
+from `USER`/`LOGNAME`), the audit trail records that account, and an `--actor`
+that names someone else is refused. Unknown accounts, malformed or unsafe policy
+files, and unlisted actions exit `2` before any repository state changes. Without
+a policy, behaviour is unchanged. This is a guardrail against mistakes by other
+accounts, not a sandbox: whoever can edit the policy file can grant any role.
+
 ## CI and enforcement boundaries
 
 See [the trusted-base workflow example](examples/trusted-base-scan.yml) and
