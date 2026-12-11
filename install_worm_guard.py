@@ -15,6 +15,7 @@ import sys
 
 import audit_trail
 import rbac_policy
+import worm_guard
 
 MARK = '# FONT_WORM_GUARD_V1'
 POSIX_SHELLS = {'sh', 'dash', 'ash'}
@@ -114,6 +115,13 @@ def _check_not_world_writable(path, label, allow_leaf_symlink=False):
         if cur.is_symlink() and cur not in _OS_ROOT_SYMLINKS:
             raise ValueError(f'Refusing {label} under symlinked parent directory: {cur}')
         cur = cur.parent
+    if not path.is_symlink() and path.exists() and not _POSIX_MODE_BITS:
+        try:
+            world_writable = worm_guard._windows_world_writable(path)
+        except (OSError, ValueError) as exc:
+            raise ValueError(f'Cannot verify permissions for {label}: {path} ({exc})') from exc
+        if world_writable:
+            raise ValueError(f'Refusing world-writable {label}: {path} (Windows ACL grants write to a broad group)')
     if _POSIX_MODE_BITS and not path.is_symlink() and path.exists():
         mode = stat.S_IMODE(path.stat().st_mode)
         if mode & stat.S_IWOTH:

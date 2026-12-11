@@ -45,6 +45,121 @@ _OS_ROOT_SYMLINKS = {pathlib.Path('/var'), pathlib.Path('/tmp'), pathlib.Path('/
 # file or directory (access is governed by ACLs), so a mode-bit check would refuse every path there.
 _POSIX_MODE_BITS = os.name == 'posix'
 
+# Windows access is governed by the file's DACL. These well-known principals cover every local or
+# signed-in account, so an allow entry that gives any of them write access makes the path world-writable.
+_WINDOWS_BROAD_SIDS = frozenset({
+    'S-1-1-0',       # Everyone
+    'S-1-5-7',       # Anonymous logon
+    'S-1-5-11',      # Authenticated Users
+    'S-1-5-32-545',  # Users
+    'S-1-5-32-546',  # Guests
+})
+_WINDOWS_WRITE_MASK = (
+    0x00000002    # write data / add file
+    | 0x00000004  # append data / add subdirectory
+    | 0x00000010  # write extended attributes
+    | 0x00000040  # delete child
+    | 0x00000100  # write attributes
+    | 0x00010000  # delete
+    | 0x00040000  # change permissions
+    | 0x00080000  # take ownership
+    | 0x10000000  # generic all
+    | 0x40000000  # generic write
+)
+_WINDOWS_ALLOW_ACE_TYPES = {0, 9}         # access-allowed, access-allowed callback
+_WINDOWS_DENY_ACE_TYPES = {1, 10}         # access-denied, access-denied callback
+_WINDOWS_OBJECT_ACE_TYPES = {5, 6, 11, 12}  # object ACEs carry optional GUIDs before the SID
+_WINDOWS_INHERIT_ONLY = 0x08
+_WINDOWS_FULL_CONTROL = 0x001F01FF
+
+
+def _windows_acl_has_world_write(aces):
+    """Return whether a DACL lets a broad principal write to the object itself.
+
+    ``aces`` is a sequence of ``(ace_type, ace_flags, access_mask, sid_string)``. Inherit-only
+    entries apply to children, not to the object, and are ignored. Deny entries are ignored, so a
+    broad allow entry is refused even if a deny entry would mask it. Object ACEs are not expected on
+    files and raise ``ValueError`` so the caller fails closed.
+    """
+    for ace_type, ace_flags, mask, sid in aces:
+        if ace_type in _WINDOWS_OBJECT_ACE_TYPES:
+            raise ValueError(f'unsupported object ACE type {ace_type}')
+        if ace_type not in _WINDOWS_ALLOW_ACE_TYPES:
+            continue
+        if ace_flags & _WINDOWS_INHERIT_ONLY:
+            continue
+        if sid in _WINDOWS_BROAD_SIDS and mask & _WINDOWS_WRITE_MASK:
+            return True
+    return False
+
+
+def _windows_acl_aces(path):
+    """Read the DACL of ``path`` as ``(ace_type, ace_flags, access_mask, sid_string)`` tuples (Windows only)."""
+    if os.name != 'nt':
+        raise OSError('Windows ACL inspection is only available on Windows')
+    import ctypes
+    from ctypes import wintypes
+
+    advapi = ctypes.WinDLL('advapi32', use_last_error=True)
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    get_security_info = advapi.GetNamedSecurityInfoW
+    get_security_info.argtypes = [
+        wintypes.LPCWSTR, ctypes.c_int, wintypes.DWORD,
+        ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    get_security_info.restype = wintypes.DWORD
+    get_ace = advapi.GetAce
+    get_ace.argtypes = [ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p)]
+    get_ace.restype = wintypes.BOOL
+    sid_to_text = advapi.ConvertSidToStringSidW
+    sid_to_text.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.LPWSTR)]
+    sid_to_text.restype = wintypes.BOOL
+    local_free = kernel.LocalFree
+    local_free.argtypes = [ctypes.c_void_p]
+    local_free.restype = ctypes.c_void_p
+
+    se_file_object, dacl_security_information = 1, 0x00000004
+    dacl = ctypes.c_void_p()
+    descriptor = ctypes.c_void_p()
+    status = get_security_info(str(path), se_file_object, dacl_security_information,
+                               None, None, ctypes.byref(dacl), None, ctypes.byref(descriptor))
+    if status != 0:
+        raise ctypes.WinError(status)
+    try:
+        if not dacl.value:
+            # A NULL DACL grants full control to everyone.
+            return [(0, 0, _WINDOWS_FULL_CONTROL, 'S-1-1-0')]
+        # ACL header: revision (1), padding (1), size (2), ACE count (2), padding (2).
+        ace_count = ctypes.cast(dacl, ctypes.POINTER(ctypes.c_uint16))[2]
+        aces = []
+        for index in range(ace_count):
+            ace = ctypes.c_void_p()
+            if not get_ace(dacl, index, ctypes.byref(ace)):
+                raise ctypes.WinError(ctypes.get_last_error())
+            header = ctypes.cast(ace, ctypes.POINTER(ctypes.c_ubyte))
+            ace_type, ace_flags = header[0], header[1]
+            mask = ctypes.cast(ctypes.c_void_p(ace.value + 4), ctypes.POINTER(ctypes.c_uint32))[0]
+            sid = None
+            if ace_type in _WINDOWS_ALLOW_ACE_TYPES or ace_type in _WINDOWS_DENY_ACE_TYPES:
+                text = wintypes.LPWSTR()
+                if not sid_to_text(ctypes.c_void_p(ace.value + 8), ctypes.byref(text)):
+                    raise ctypes.WinError(ctypes.get_last_error())
+                try:
+                    sid = text.value
+                finally:
+                    local_free(ctypes.cast(text, ctypes.c_void_p))
+            aces.append((ace_type, ace_flags, mask, sid))
+        return aces
+    finally:
+        local_free(descriptor)
+
+
+def _windows_world_writable(path):
+    """Return whether the Windows DACL of ``path`` grants write to a broad principal; raise if unreadable."""
+    return _windows_acl_has_world_write(_windows_acl_aces(path))
+
 
 def verify_safe_permissions(path, label):
     """Reject symlinks (including parent components) or world-writable paths before trusting hook/repo state."""
@@ -56,7 +171,15 @@ def verify_safe_permissions(path, label):
         if cur.is_symlink() and cur not in _OS_ROOT_SYMLINKS:
             raise AccessDeniedError(f'Refusing {label} under symlinked parent directory: {cur}')
         cur = cur.parent
-    if not p.exists() or not _POSIX_MODE_BITS:
+    if not p.exists():
+        return
+    if not _POSIX_MODE_BITS:
+        try:
+            world_writable = _windows_world_writable(p)
+        except (OSError, ValueError) as exc:
+            raise AccessDeniedError(f'Cannot verify permissions for {label}: {p} ({exc})') from exc
+        if world_writable:
+            raise AccessDeniedError(f'Refusing world-writable {label}: {p} (Windows ACL grants write to a broad group)')
         return
     mode = stat.S_IMODE(p.stat().st_mode)
     if mode & stat.S_IWOTH:
@@ -344,7 +467,7 @@ def main(argv=None):
     parser.add_argument('--max-ref-lines', type=parse_positive_int, default=DEFAULT_MAX_REF_LINES)
     parser.add_argument('--allow-ref-prefix', action='append', default=[], help='Permitted ref prefix under refs/ (repeatable)')
     parser.add_argument('--deny-ref-prefix', action='append', default=[], help='Denied ref prefix under refs/ (repeatable)')
-    parser.add_argument('--strict-permissions', action='store_true', help='Fail closed if hook/repo paths are world-writable')
+    parser.add_argument('--strict-permissions', action='store_true', help='Fail closed if hook/repo paths are world-writable (POSIX other-write bit; on Windows, an ACL entry granting write to Everyone, Anonymous, Authenticated Users, Users or Guests) or if their permissions cannot be read')
     parser.add_argument('--scorecard-ledger', help='Optional local JSON ledger path to record scan outcome metrics (offline, zero-telemetry)')
     parser.add_argument('--department', help='Department or repo label used when recording to --scorecard-ledger')
     parser.add_argument('--audit-log', help='Optional local append-only SHA-256 JSONL audit trail path (or FONT_WORM_GUARD_AUDIT_LOG; offline, zero-telemetry)')

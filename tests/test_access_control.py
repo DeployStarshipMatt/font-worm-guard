@@ -27,6 +27,20 @@ def _init_repo(root):
     _git(root, 'config', 'user.email', 'test@example.invalid')
 
 
+def _make_world_writable(path):
+    if os.name == 'nt':
+        subprocess.run(['icacls', str(path), '/grant', '*S-1-1-0:(OI)(CI)(M)'], check=True, capture_output=True)
+    else:
+        path.chmod(0o777)
+
+
+def _undo_world_writable(path, old_mode):
+    if os.name == 'nt':
+        subprocess.run(['icacls', str(path), '/remove:g', '*S-1-1-0'], check=True, capture_output=True)
+    else:
+        path.chmod(old_mode)
+
+
 def _commit_file(repo, name='a.txt', content='ok'):
     target = repo / name
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -80,26 +94,23 @@ class AccessControlTests(unittest.TestCase):
             self.assertIn('AccessDeniedError', stderr.getvalue())
 
     def test_installer_and_strict_permissions_refuse_world_writable_paths(self):
-        if os.name != 'posix':
-            return
         with tempfile.TemporaryDirectory() as tmp:
             repo = pathlib.Path(tmp)
             _init_repo(repo)
             _commit_file(repo)
             hook = installer.install(repo)
             scanner = repo / '.git' / 'font-worm-guard.py'
-            self.assertEqual(stat.S_IMODE(hook.stat().st_mode) & stat.S_IWOTH, 0)
-            self.assertEqual(stat.S_IMODE(scanner.stat().st_mode) & stat.S_IWOTH, 0)
+            if os.name == 'posix':  # Windows reports 0o666 for every writable file; the ACL is checked below
+                self.assertEqual(stat.S_IMODE(hook.stat().st_mode) & stat.S_IWOTH, 0)
+                self.assertEqual(stat.S_IMODE(scanner.stat().st_mode) & stat.S_IWOTH, 0)
 
             rc_strict_ok = guard.main(['--repo', str(repo), '--ref', 'HEAD', '--strict-permissions'])
             self.assertEqual(rc_strict_ok, 0)
 
-            if os.name != 'posix':
-                return  # mode bits are not a permission signal on Windows; see test_world_writable_check_is_posix_only
             hooks_dir = hook.parent
             old_mode = stat.S_IMODE(hooks_dir.stat().st_mode)
             try:
-                hooks_dir.chmod(0o777)
+                _make_world_writable(hooks_dir)
                 with self.assertRaises(ValueError):
                     installer.install(repo)
                 stderr = io.StringIO()
@@ -108,28 +119,73 @@ class AccessControlTests(unittest.TestCase):
                 self.assertEqual(rc_strict_bad, 2)
                 self.assertIn('AccessDeniedError', stderr.getvalue())
             finally:
-                hooks_dir.chmod(old_mode)
+                _undo_world_writable(hooks_dir, old_mode)
 
+    def test_windows_acl_classifier_detects_broad_write_grants(self):
+        allow, deny, inherit_only = 0, 1, 0x08
+        write_data, read_only, generic_write = 0x00000002, 0x001200A9, 0x40000000
+        for sid in ('S-1-1-0', 'S-1-5-7', 'S-1-5-11', 'S-1-5-32-545', 'S-1-5-32-546'):
+            with self.subTest(sid=sid):
+                self.assertTrue(guard._windows_acl_has_world_write([(allow, 0, write_data, sid)]))
+                self.assertTrue(guard._windows_acl_has_world_write([(allow, 0, generic_write, sid)]))
+                self.assertFalse(guard._windows_acl_has_world_write([(allow, 0, read_only, sid)]))
+                self.assertFalse(guard._windows_acl_has_world_write([(allow, inherit_only, write_data, sid)]))
+                self.assertFalse(guard._windows_acl_has_world_write([(deny, 0, write_data, sid)]))
+        owner_only = [(allow, 0, 0x001F01FF, 'S-1-5-18'), (allow, 0, 0x001F01FF, 'S-1-5-32-544'),
+                      (allow, 0, 0x001F01FF, 'S-1-5-21-1-2-3-1000')]
+        self.assertFalse(guard._windows_acl_has_world_write(owner_only))
+        self.assertTrue(guard._windows_acl_has_world_write(owner_only + [(allow, 0x10, 0x001301BF, 'S-1-5-11')]))
+        with self.assertRaises(ValueError):
+            guard._windows_acl_has_world_write([(5, 0, write_data, None)])
 
-    def test_world_writable_check_is_posix_only(self):
-        """Windows reports 0o777 for every writable path; the mode check must not refuse it there."""
+    def test_windows_branch_refuses_broad_write_acl_and_accepts_owner_only_acl(self):
+        everyone_write = [(0, 0, 0x001F01FF, 'S-1-5-18'), (0, 0, 0x00000002, 'S-1-1-0')]
+        owner_only = [(0, 0, 0x001F01FF, 'S-1-5-18'), (0, 0, 0x001F01FF, 'S-1-5-21-1-2-3-1000')]
+        with tempfile.TemporaryDirectory() as td:
+            target = pathlib.Path(td)
+            with mock.patch.object(guard, '_POSIX_MODE_BITS', False), mock.patch.object(installer, '_POSIX_MODE_BITS', False):
+                with mock.patch.object(guard, '_windows_acl_aces', return_value=everyone_write):
+                    with self.assertRaisesRegex(guard.AccessDeniedError, 'Windows ACL'):
+                        guard.verify_safe_permissions(target, 'repository directory')
+                    with self.assertRaisesRegex(ValueError, 'Windows ACL'):
+                        installer._check_not_world_writable(target, 'repository directory')
+                with mock.patch.object(guard, '_windows_acl_aces', return_value=owner_only):
+                    guard.verify_safe_permissions(target, 'repository directory')
+                    installer._check_not_world_writable(target, 'repository directory')
+
+    def test_windows_permission_checks_fail_closed_when_acl_unreadable(self):
+        with tempfile.TemporaryDirectory() as td:
+            target = pathlib.Path(td)
+            for error in (OSError('access denied'), ValueError('unsupported object ACE type 5')):
+                with self.subTest(error=error), mock.patch.object(guard, '_POSIX_MODE_BITS', False), \
+                        mock.patch.object(installer, '_POSIX_MODE_BITS', False), \
+                        mock.patch.object(guard, '_windows_acl_aces', side_effect=error):
+                    with self.assertRaisesRegex(guard.AccessDeniedError, 'Cannot verify permissions'):
+                        guard.verify_safe_permissions(target, 'repository directory')
+                    with self.assertRaisesRegex(ValueError, 'Cannot verify permissions'):
+                        installer._check_not_world_writable(target, 'repository directory')
+
+    def test_mode_bits_are_used_only_on_posix(self):
+        self.assertEqual(guard._POSIX_MODE_BITS, os.name == 'posix')
+        self.assertEqual(installer._POSIX_MODE_BITS, os.name == 'posix')
+        if os.name != 'nt':
+            with self.assertRaises(OSError):
+                guard._windows_acl_aces(pathlib.Path('.'))
+
+    @unittest.skipUnless(os.name == 'nt', 'reads a real Windows ACL')
+    def test_windows_real_acl_owner_only_accepted_and_everyone_write_refused(self):
         with tempfile.TemporaryDirectory() as td:
             target = pathlib.Path(td) / 'repo'
             target.mkdir()
-            target.chmod(0o777)
-            try:
-                with mock.patch.object(guard, '_POSIX_MODE_BITS', True), mock.patch.object(installer, '_POSIX_MODE_BITS', True):
-                    with self.assertRaises(guard.AccessDeniedError):
-                        guard.verify_safe_permissions(target, 'repository directory')
-                    with self.assertRaises(ValueError):
-                        installer._check_not_world_writable(target, 'repository directory')
-                with mock.patch.object(guard, '_POSIX_MODE_BITS', False), mock.patch.object(installer, '_POSIX_MODE_BITS', False):
-                    guard.verify_safe_permissions(target, 'repository directory')
-                    installer._check_not_world_writable(target, 'repository directory')
-            finally:
-                target.chmod(0o700)
-        self.assertEqual(guard._POSIX_MODE_BITS, os.name == 'posix')
-        self.assertEqual(installer._POSIX_MODE_BITS, os.name == 'posix')
+            guard.verify_safe_permissions(target, 'repository directory')
+            installer._check_not_world_writable(target, 'repository directory')
+            subprocess.run(['icacls', str(target), '/grant', '*S-1-5-11:(OI)(CI)(IO)(M)'], check=True, capture_output=True)
+            guard.verify_safe_permissions(target, 'repository directory')
+            subprocess.run(['icacls', str(target), '/grant', '*S-1-1-0:(W)'], check=True, capture_output=True)
+            with self.assertRaisesRegex(guard.AccessDeniedError, 'Windows ACL'):
+                guard.verify_safe_permissions(target, 'repository directory')
+            with self.assertRaisesRegex(ValueError, 'Windows ACL'):
+                installer._check_not_world_writable(target, 'repository directory')
 
     def test_refuses_hooks_under_symlinked_parent_directory(self):
         if os.name != 'posix':
