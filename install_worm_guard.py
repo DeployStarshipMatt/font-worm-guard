@@ -32,6 +32,9 @@ SNAPSHOT_ID_RE = re.compile(
 )
 SHA256_RE = re.compile(r'\A[0-9a-f]{64}\Z', re.ASCII)
 _OS_ROOT_SYMLINKS = {pathlib.Path('/var'), pathlib.Path('/tmp'), pathlib.Path('/etc')}
+# POSIX mode bits only mean something on POSIX. On Windows os.stat reports 0o777 for any writable
+# file or directory (access is governed by ACLs), so a mode-bit check would refuse every path there.
+_POSIX_MODE_BITS = os.name == 'posix'
 
 
 def legacy_hook_body(previous, backup):
@@ -111,7 +114,7 @@ def _check_not_world_writable(path, label, allow_leaf_symlink=False):
         if cur.is_symlink() and cur not in _OS_ROOT_SYMLINKS:
             raise ValueError(f'Refusing {label} under symlinked parent directory: {cur}')
         cur = cur.parent
-    if not path.is_symlink() and path.exists():
+    if _POSIX_MODE_BITS and not path.is_symlink() and path.exists():
         mode = stat.S_IMODE(path.stat().st_mode)
         if mode & stat.S_IWOTH:
             raise ValueError(f'Refusing world-writable {label}: {path} (mode {oct(mode)})')

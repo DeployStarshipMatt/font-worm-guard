@@ -41,6 +41,9 @@ def _normalize_ref_prefixes(values, label):
 
 
 _OS_ROOT_SYMLINKS = {pathlib.Path('/var'), pathlib.Path('/tmp'), pathlib.Path('/etc')}
+# POSIX mode bits only mean something on POSIX. On Windows os.stat reports 0o777 for any writable
+# file or directory (access is governed by ACLs), so a mode-bit check would refuse every path there.
+_POSIX_MODE_BITS = os.name == 'posix'
 
 
 def verify_safe_permissions(path, label):
@@ -53,7 +56,7 @@ def verify_safe_permissions(path, label):
         if cur.is_symlink() and cur not in _OS_ROOT_SYMLINKS:
             raise AccessDeniedError(f'Refusing {label} under symlinked parent directory: {cur}')
         cur = cur.parent
-    if not p.exists():
+    if not p.exists() or not _POSIX_MODE_BITS:
         return
     mode = stat.S_IMODE(p.stat().st_mode)
     if mode & stat.S_IWOTH:

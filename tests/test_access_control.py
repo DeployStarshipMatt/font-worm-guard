@@ -94,6 +94,8 @@ class AccessControlTests(unittest.TestCase):
             rc_strict_ok = guard.main(['--repo', str(repo), '--ref', 'HEAD', '--strict-permissions'])
             self.assertEqual(rc_strict_ok, 0)
 
+            if os.name != 'posix':
+                return  # mode bits are not a permission signal on Windows; see test_world_writable_check_is_posix_only
             hooks_dir = hook.parent
             old_mode = stat.S_IMODE(hooks_dir.stat().st_mode)
             try:
@@ -108,6 +110,26 @@ class AccessControlTests(unittest.TestCase):
             finally:
                 hooks_dir.chmod(old_mode)
 
+
+    def test_world_writable_check_is_posix_only(self):
+        """Windows reports 0o777 for every writable path; the mode check must not refuse it there."""
+        with tempfile.TemporaryDirectory() as td:
+            target = pathlib.Path(td) / 'repo'
+            target.mkdir()
+            target.chmod(0o777)
+            try:
+                with mock.patch.object(guard, '_POSIX_MODE_BITS', True), mock.patch.object(installer, '_POSIX_MODE_BITS', True):
+                    with self.assertRaises(guard.AccessDeniedError):
+                        guard.verify_safe_permissions(target, 'repository directory')
+                    with self.assertRaises(ValueError):
+                        installer._check_not_world_writable(target, 'repository directory')
+                with mock.patch.object(guard, '_POSIX_MODE_BITS', False), mock.patch.object(installer, '_POSIX_MODE_BITS', False):
+                    guard.verify_safe_permissions(target, 'repository directory')
+                    installer._check_not_world_writable(target, 'repository directory')
+            finally:
+                target.chmod(0o700)
+        self.assertEqual(guard._POSIX_MODE_BITS, os.name == 'posix')
+        self.assertEqual(installer._POSIX_MODE_BITS, os.name == 'posix')
 
     def test_refuses_hooks_under_symlinked_parent_directory(self):
         if os.name != 'posix':
