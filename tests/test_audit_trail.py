@@ -49,6 +49,49 @@ def _invoke(fn, argv, *, stdin_text=None, env_overrides=None):
     return rc, out.getvalue(), err.getvalue()
 
 
+def _new_repo(root: pathlib.Path) -> tuple[pathlib.Path, str]:
+    """Create ``root/repo`` with one clean commit and return ``(repo, head_sha)``."""
+    repo = root / 'repo'
+    repo.mkdir()
+    return repo, _init_repo(repo)
+
+
+def _git_commit(repo: pathlib.Path, name: str, message: str) -> None:
+    """Stage an already-written file and commit it."""
+    subprocess.run(['git', '-C', str(repo), 'add', name], check=True)
+    subprocess.run(['git', '-C', str(repo), 'commit', '-q', '-m', message], check=True)
+
+
+def _scan(repo: pathlib.Path, *args: str, stdin_text=None, env_overrides=None):
+    """Run the worm_guard CLI against ``repo`` and return ``(rc, stdout, stderr)``."""
+    return _invoke(
+        worm_guard.main, ['--repo', str(repo), *args], stdin_text=stdin_text, env_overrides=env_overrides,
+    )
+
+
+def _file_state(path: pathlib.Path) -> tuple[bytes, int]:
+    """Return a file's bytes and permission bits."""
+    return path.read_bytes(), path.stat().st_mode & 0o777
+
+
+def _audit_failing_on(action: str, exc_type: type[BaseException], message: str, calls: list | None = None):
+    """Build a ``record_audit_event`` stand-in that raises on ``action`` and delegates every other call.
+
+    The real recorder is captured now, so call this before patching ``audit_trail.record_audit_event``.
+    When ``calls`` is given, every requested action is appended to it.
+    """
+    real_record = audit_trail.record_audit_event
+
+    def _record(*args, **kwargs):
+        if calls is not None:
+            calls.append(kwargs.get('action'))
+        if kwargs.get('action') == action:
+            raise exc_type(message)
+        return real_record(*args, **kwargs)
+
+    return _record
+
+
 class TestAuditValidationAndRedaction(unittest.TestCase):
     def test_event_id_timestamp_action_and_decision_id_validation(self) -> None:
         eid, dt, seq = audit_trail.validate_event_id('aud-20261208T123456Z-000001')
@@ -344,51 +387,43 @@ class TestImmutableChainAndTamperDetection(unittest.TestCase):
 
 
 class TestProductionCallerAuditIntegration(unittest.TestCase):
+    def _scan_each_post_auth_outcome(self, repo: pathlib.Path, sha: str, log_path: pathlib.Path) -> None:
+        """Drive worm_guard through ALLOWED x2, access DENIED, quota DENIED, then BLOCKED, in that order."""
+        # 1. Clean scan via CLI --audit-log -> exit 0, ALLOWED recorded.
+        rc0, _, _ = _scan(repo, '--ref', 'HEAD', '--audit-log', str(log_path), '--actor', 'sec-ci')
+        self.assertEqual(rc0, 0)
+
+        # 2. Clean scan via FONT_WORM_GUARD_AUDIT_LOG env var -> exit 0, ALLOWED recorded.
+        rc_env, _, _ = _scan(repo, '--ref', 'HEAD', env_overrides={'FONT_WORM_GUARD_AUDIT_LOG': str(log_path)})
+        self.assertEqual(rc_env, 0)
+
+        # 3. AccessPolicy denial -> exit 2, DENIED recorded (never ALLOWED pre-auth).
+        zero = '0' * 40
+        rc_deny, _, _ = _scan(
+            repo, '--pre-push', '--deny-ref-prefix', 'refs/heads/prod', '--audit-log', str(log_path),
+            stdin_text=f'refs/heads/prod {sha} refs/heads/prod {zero}\n',
+        )
+        self.assertEqual(rc_deny, 2)
+
+        # 4. ScanQuota exceeded -> exit 2, DENIED recorded.
+        (repo / 'extra.txt').write_text('second blob\n', encoding='utf-8')
+        _git_commit(repo, 'extra.txt', 'second')
+        rc_quota, _, _ = _scan(repo, '--ref', 'HEAD', '--max-blobs', '1', '--audit-log', str(log_path))
+        self.assertEqual(rc_quota, 2)
+
+        # 5. Disguised font finding -> exit 1, BLOCKED recorded with rule names only.
+        (repo / 'bad.woff2').write_bytes(b'inert fake font payload')
+        _git_commit(repo, 'bad.woff2', 'fake font')
+        rc_blk, _, _ = _scan(repo, '--ref', 'HEAD', '--audit-log', str(log_path))
+        self.assertEqual(rc_blk, 1)
+
     def test_worm_guard_records_post_auth_outcomes_and_fails_closed_on_audit_failure(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
-            repo = root / 'repo'
-            repo.mkdir()
-            sha = _init_repo(repo)
+            repo, sha = _new_repo(root)
             log_path = root / 'scan-audit.jsonl'
 
-            # 1. Clean scan via CLI --audit-log -> exit 0, ALLOWED recorded.
-            rc0, _, _ = _invoke(worm_guard.main, [
-                '--repo', str(repo), '--ref', 'HEAD', '--audit-log', str(log_path), '--actor', 'sec-ci',
-            ])
-            self.assertEqual(rc0, 0)
-
-            # 2. Clean scan via FONT_WORM_GUARD_AUDIT_LOG env var -> exit 0, ALLOWED recorded.
-            rc_env, _, _ = _invoke(
-                worm_guard.main, ['--repo', str(repo), '--ref', 'HEAD'],
-                env_overrides={'FONT_WORM_GUARD_AUDIT_LOG': str(log_path)},
-            )
-            self.assertEqual(rc_env, 0)
-
-            # 3. AccessPolicy denial -> exit 2, DENIED recorded (never ALLOWED pre-auth).
-            zero = '0' * 40
-            rc_deny, _, _ = _invoke(
-                worm_guard.main,
-                ['--repo', str(repo), '--pre-push', '--deny-ref-prefix', 'refs/heads/prod', '--audit-log', str(log_path)],
-                stdin_text=f'refs/heads/prod {sha} refs/heads/prod {zero}\n',
-            )
-            self.assertEqual(rc_deny, 2)
-
-            # 4. ScanQuota exceeded -> exit 2, DENIED recorded.
-            (repo / 'extra.txt').write_text('second blob\n', encoding='utf-8')
-            subprocess.run(['git', '-C', str(repo), 'add', 'extra.txt'], check=True)
-            subprocess.run(['git', '-C', str(repo), 'commit', '-q', '-m', 'second'], check=True)
-            rc_quota, _, _ = _invoke(worm_guard.main, [
-                '--repo', str(repo), '--ref', 'HEAD', '--max-blobs', '1', '--audit-log', str(log_path),
-            ])
-            self.assertEqual(rc_quota, 2)
-
-            # 5. Disguised font finding -> exit 1, BLOCKED recorded with rule names only.
-            (repo / 'bad.woff2').write_bytes(b'inert fake font payload')
-            subprocess.run(['git', '-C', str(repo), 'add', 'bad.woff2'], check=True)
-            subprocess.run(['git', '-C', str(repo), 'commit', '-q', '-m', 'fake font'], check=True)
-            rc_blk, _, _ = _invoke(worm_guard.main, ['--repo', str(repo), '--ref', 'HEAD', '--audit-log', str(log_path)])
-            self.assertEqual(rc_blk, 1)
+            self._scan_each_post_auth_outcome(repo, sha, log_path)
 
             events = audit_trail.load_audit_events(log_path)
             self.assertEqual([(e.action, e.outcome, e.details['exitCode']) for e in events], [
@@ -402,22 +437,18 @@ class TestProductionCallerAuditIntegration(unittest.TestCase):
 
             # 6. Tampered audit log MUST fail closed (exit 2) even when scanning a clean ref!
             log_path.write_bytes(log_path.read_bytes().replace(b'sec-ci', b'forged', 1))
-            rc_fail, _, err_fail = _invoke(worm_guard.main, [
-                '--repo', str(repo), '--ref', sha, '--audit-log', str(log_path),
-            ])
+            rc_fail, _, err_fail = _scan(repo, '--ref', sha, '--audit-log', str(log_path))
             self.assertEqual(rc_fail, 2)
             self.assertIn('audit trail', err_fail.lower())
 
             # 7. Empty --audit-log path fails closed with exit 2 (never silently skipped).
-            rc_empty, _, _ = _invoke(worm_guard.main, ['--repo', str(repo), '--ref', sha, '--audit-log', ''])
+            rc_empty, _, _ = _scan(repo, '--ref', sha, '--audit-log', '')
             self.assertEqual(rc_empty, 2)
 
     def test_installer_durably_audits_install_backup_verify_restore_and_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
-            repo = root / 'repo'
-            repo.mkdir()
-            _init_repo(repo)
+            repo, _ = _new_repo(root)
             default_log = repo / '.git' / audit_trail.DEFAULT_AUDIT_FILENAME
 
             # Install automatically persists durable audit records inside <git-common-dir>.
@@ -459,58 +490,60 @@ class TestProductionCallerAuditIntegration(unittest.TestCase):
             self.assertEqual(refused_events[0].outcome, 'DENIED')
             self.assertNotIn(fake_tok, refused_events[0].reason)
 
+    def _assert_fresh_install_leaves_nothing_behind(self, repo: pathlib.Path, paths, fail_on_hook_install, calls) -> None:
+        """Case 1: backup.create succeeds, hook.install audit fails -> zero hook/scanner/backup left behind."""
+        hook_path, backup_path, scanner_path = paths
+        with mock.patch.object(audit_trail, 'record_audit_event', side_effect=fail_on_hook_install):
+            rc_fail, _, err_fail = _invoke(installer.main, [str(repo)])
+        self.assertEqual(rc_fail, 2)
+        self.assertIn('Simulated read-only audit sink', err_fail)
+        self.assertEqual(calls, ['backup.create', 'hook.install'])
+        self.assertFalse(hook_path.exists())
+        self.assertFalse(backup_path.exists())
+        self.assertFalse(scanner_path.exists())
+
+    def _assert_reinstall_preserves_existing_install(self, repo: pathlib.Path, paths, fail_on_hook_install):
+        """Case 2: a failed upgrade over an existing install keeps exact bytes and permissions.
+
+        Returns ``(orig_hook, custom_hook, orig_scanner, orig_scanner_mode)`` from the good install.
+        """
+        hook_path, backup_path, scanner_path = paths
+        installer.install(repo)
+        orig_hook, orig_hook_mode = _file_state(hook_path)
+        orig_backup = backup_path.read_bytes()
+        orig_scanner, orig_scanner_mode = _file_state(scanner_path)
+        custom_hook = orig_hook + b'# custom-sentinel\n'
+        hook_path.write_bytes(custom_hook)
+        scanner_path.write_bytes(b'# outdated-scanner\n')
+        scanner_path.chmod(0o600)
+        # Windows keeps only the read-only flag, so compare against what the OS reports after chmod.
+        custom_scanner_mode = scanner_path.stat().st_mode & 0o777
+        if os.name == 'posix':
+            self.assertEqual(custom_scanner_mode, 0o600)
+
+        with mock.patch.object(audit_trail, 'record_audit_event', side_effect=fail_on_hook_install):
+            with self.assertRaises(audit_trail.AuditPermissionError):
+                installer.install(repo)
+
+        self.assertEqual(_file_state(hook_path), (custom_hook, orig_hook_mode))
+        self.assertEqual(backup_path.read_bytes(), orig_backup)
+        self.assertEqual(_file_state(scanner_path), (b'# outdated-scanner\n', custom_scanner_mode))
+        return orig_hook, custom_hook, orig_scanner, orig_scanner_mode
+
     def test_install_and_restore_roll_back_hook_and_scanner_when_audit_append_fails(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            root = pathlib.Path(td)
-            repo = root / 'repo'
-            repo.mkdir()
-            _init_repo(repo)
+            repo, _ = _new_repo(pathlib.Path(td))
             _, _, hook_path, backup_path, scanner_path = installer._resolve_repo_paths(repo)
+            paths = (hook_path, backup_path, scanner_path)
 
-            # Case 1: Fresh install — backup.create succeeds, hook.install audit fails -> zero hook/scanner/backup left behind.
-            real_record = audit_trail.record_audit_event
-            calls = []
-
-            def fail_on_hook_install(*args, **kwargs):
-                calls.append(kwargs.get('action'))
-                if kwargs.get('action') == 'hook.install':
-                    raise audit_trail.AuditPermissionError('Simulated read-only audit sink')
-                return real_record(*args, **kwargs)
-
-            with mock.patch.object(audit_trail, 'record_audit_event', side_effect=fail_on_hook_install):
-                rc_fail, _, err_fail = _invoke(installer.main, [str(repo)])
-            self.assertEqual(rc_fail, 2)
-            self.assertIn('Simulated read-only audit sink', err_fail)
-            self.assertEqual(calls, ['backup.create', 'hook.install'])
-            self.assertFalse(hook_path.exists())
-            self.assertFalse(backup_path.exists())
-            self.assertFalse(scanner_path.exists())
-
-            # Case 2: Upgrade/reinstall over an existing guard installation preserves exact bytes and permissions on failure.
-            installer.install(repo)
-            orig_hook = hook_path.read_bytes()
-            orig_backup = backup_path.read_bytes()
-            orig_scanner = scanner_path.read_bytes()
-            orig_hook_mode = hook_path.stat().st_mode & 0o777
-            orig_scanner_mode = scanner_path.stat().st_mode & 0o777
-            custom_hook = orig_hook + b'# custom-sentinel\n'
-            hook_path.write_bytes(custom_hook)
-            scanner_path.write_bytes(b'# outdated-scanner\n')
-            scanner_path.chmod(0o600)
-            # Windows keeps only the read-only flag, so compare against what the OS reports after chmod.
-            custom_scanner_mode = scanner_path.stat().st_mode & 0o777
-            if os.name == 'posix':
-                self.assertEqual(custom_scanner_mode, 0o600)
-
-            with mock.patch.object(audit_trail, 'record_audit_event', side_effect=fail_on_hook_install):
-                with self.assertRaises(audit_trail.AuditPermissionError):
-                    installer.install(repo)
-
-            self.assertEqual(hook_path.read_bytes(), custom_hook)
-            self.assertEqual(hook_path.stat().st_mode & 0o777, orig_hook_mode)
-            self.assertEqual(backup_path.read_bytes(), orig_backup)
-            self.assertEqual(scanner_path.read_bytes(), b'# outdated-scanner\n')
-            self.assertEqual(scanner_path.stat().st_mode & 0o777, custom_scanner_mode)
+            calls: list = []
+            fail_on_hook_install = _audit_failing_on(
+                'hook.install', audit_trail.AuditPermissionError, 'Simulated read-only audit sink', calls,
+            )
+            self._assert_fresh_install_leaves_nothing_behind(repo, paths, fail_on_hook_install, calls)
+            orig_hook, custom_hook, orig_scanner, orig_scanner_mode = (
+                self._assert_reinstall_preserves_existing_install(repo, paths, fail_on_hook_install)
+            )
 
             # Take a verified snapshot of the good install, then mutate hook & fail restore_backup on audit write.
             hook_path.write_bytes(orig_hook)
@@ -519,11 +552,7 @@ class TestProductionCallerAuditIntegration(unittest.TestCase):
             known_good = installer.create_backup(repo, reason='known-good')
             hook_path.write_bytes(custom_hook)
 
-            def fail_on_restore_audit(*args, **kwargs):
-                if kwargs.get('action') == 'backup.restore':
-                    raise OSError('Simulated disk full on restore audit')
-                return real_record(*args, **kwargs)
-
+            fail_on_restore_audit = _audit_failing_on('backup.restore', OSError, 'Simulated disk full on restore audit')
             with mock.patch.object(audit_trail, 'record_audit_event', side_effect=fail_on_restore_audit):
                 with self.assertRaises(OSError):
                     installer.restore_backup(repo, snapshot_id=known_good['snapshotId'])
@@ -536,9 +565,7 @@ class TestProductionCallerAuditIntegration(unittest.TestCase):
     def test_scorecard_monitor_links_and_verifies_immutable_audit_trail(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = pathlib.Path(td)
-            repo = root / 'repo'
-            repo.mkdir()
-            _init_repo(repo)
+            repo, _ = _new_repo(root)
             ledger = root / 'scorecard.json'
             log_path = root / 'combined-audit.jsonl'
 
