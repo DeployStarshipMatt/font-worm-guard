@@ -25,8 +25,12 @@ from pathlib import Path
 SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
 USES_RE = re.compile(r"^\s*(?:-\s*)?uses:\s*['\"]?([^'\"#\s]+)['\"]?")
 TOP_LEVEL_KEY_RE = re.compile(r"^([A-Za-z0-9_-]+):\s*(.*)$")
-PERMISSIONS_WRITE_ALL_RE = re.compile(r"^\s*permissions:\s*write-all\b", re.IGNORECASE)
-PULL_REQUEST_TARGET_RE = re.compile(r"^\s*pull_request_target\b")
+ON_TOP_LEVEL_RE = re.compile(r"^(?:['\"])?on(?:['\"])?\s*:\s*(.*)$")
+PERMISSIONS_WRITE_ALL_RE = re.compile(
+    r"^\s*permissions:\s*['\"]?write-all['\"]?\b", re.IGNORECASE
+)
+EXEC_KEY_RE = re.compile(r"^\s*(?:-\s*)?(run|script):\s*(.*)$")
+BLOCK_SCALAR_RE = re.compile(r"^[|>][+-]?\d*(?:\s+#.*)?$")
 UNTRUSTED_PR_REF_RE = re.compile(
     r"github\.event\.pull_request\.head\.(?:sha|ref)|github\.head_ref"
 )
@@ -78,33 +82,189 @@ def _indent_of(line: str) -> int:
     return len(line) - len(line.lstrip(" "))
 
 
+def _strip_yaml_comment(line: str) -> str:
+    in_single = False
+    in_double = False
+    for idx, ch in enumerate(line):
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == "#" and not in_single and not in_double:
+            if idx == 0 or line[idx - 1].isspace():
+                return line[:idx].rstrip()
+    return line.rstrip()
+
+
+def _has_pull_request_target_trigger(lines: list[str]) -> bool:
+    """Pre-scan workflow triggers regardless of key order or inline/list syntax."""
+    i = 0
+    total = len(lines)
+    while i < total:
+        raw_line = lines[i]
+        if _is_comment_line(raw_line) or not raw_line.strip():
+            i += 1
+            continue
+        on_match = ON_TOP_LEVEL_RE.match(raw_line)
+        if not on_match:
+            i += 1
+            continue
+        rest = _strip_yaml_comment(on_match.group(1)).strip()
+        if rest:
+            if re.search(r"\bpull_request_target\b", rest):
+                return True
+            if rest.startswith("[") and "]" not in rest:
+                j = i + 1
+                while j < total:
+                    sub = _strip_yaml_comment(lines[j])
+                    if re.search(r"\bpull_request_target\b", sub):
+                        return True
+                    if "]" in sub:
+                        break
+                    j += 1
+            i += 1
+            continue
+        j = i + 1
+        while j < total:
+            nxt = lines[j]
+            stripped = nxt.strip()
+            if not stripped or stripped.startswith("#"):
+                j += 1
+                continue
+            if _indent_of(nxt) == 0:
+                break
+            clean_nxt = _strip_yaml_comment(nxt)
+            if re.match(
+                r"^\s*(?:-\s*)?(?:['\"])?pull_request_target(?:['\"])?(?:\s*:|\s*$)",
+                clean_nxt,
+            ):
+                return True
+            j += 1
+        i = j
+    return False
+
+
+def _collect_step_block(lines: list[str], uses_idx: int) -> list[tuple[int, str]]:
+    """Collect the full YAML step block containing lines[uses_idx]."""
+    uses_line = lines[uses_idx]
+    uses_stripped = uses_line.lstrip(" ")
+    if uses_stripped.startswith("-"):
+        start_idx = uses_idx
+        dash_indent = _indent_of(uses_line)
+    else:
+        uses_indent = _indent_of(uses_line)
+        start_idx = uses_idx
+        dash_indent = uses_indent
+        for k in range(uses_idx - 1, -1, -1):
+            prev = lines[k]
+            prev_stripped = prev.strip()
+            if not prev_stripped or prev_stripped.startswith("#"):
+                continue
+            prev_indent = _indent_of(prev)
+            if prev_indent < uses_indent:
+                if prev.lstrip(" ").startswith("-"):
+                    start_idx = k
+                    dash_indent = prev_indent
+                break
+
+    block_lines: list[tuple[int, str]] = [(start_idx + 1, lines[start_idx])]
+    for j in range(start_idx + 1, len(lines)):
+        nxt = lines[j]
+        stripped = nxt.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        nxt_indent = _indent_of(nxt)
+        if nxt_indent <= dash_indent:
+            break
+        block_lines.append((j + 1, nxt))
+    return block_lines
+
+
 def _scan_workflow_text(rel_path: str, text: str) -> list[Finding]:
     findings: list[Finding] = []
     lines = text.splitlines()
 
     has_top_permissions = False
-    has_pr_target = False
+    has_pr_target = _has_pull_request_target_trigger(lines)
+    in_exec_block = False
+    exec_block_indent = 0
 
     for idx, raw_line in enumerate(lines, start=1):
-        if _is_comment_line(raw_line):
+        stripped = raw_line.strip()
+        indent = _indent_of(raw_line)
+
+        if in_exec_block:
+            if stripped and indent <= exec_block_indent:
+                in_exec_block = False
+            else:
+                if UNTRUSTED_EXPR_RE.search(raw_line):
+                    findings.append(
+                        Finding(
+                            rule_id="ci.expression-injection",
+                            severity="high",
+                            path=rel_path,
+                            line=idx,
+                            message="Untrusted GitHub event expression interpolated directly; pass via env variable.",
+                        )
+                    )
+                if not _is_comment_line(raw_line) and REMOTE_PIPE_RE.search(raw_line):
+                    findings.append(
+                        Finding(
+                            rule_id="ci.remote-pipe-exec",
+                            severity="high",
+                            path=rel_path,
+                            line=idx,
+                            message="Piping remote downloads directly into a shell is disallowed.",
+                        )
+                    )
+                continue
+
+        if not stripped or _is_comment_line(raw_line):
             continue
 
         top_match = TOP_LEVEL_KEY_RE.match(raw_line)
         if top_match and top_match.group(1) == "permissions":
             has_top_permissions = True
-            if PERMISSIONS_WRITE_ALL_RE.match(raw_line):
-                findings.append(
-                    Finding(
-                        rule_id="ci.broad-permissions",
-                        severity="high",
-                        path=rel_path,
-                        line=idx,
-                        message="Workflow grants 'permissions: write-all'; use least-privilege permissions.",
-                    )
-                )
 
-        if PULL_REQUEST_TARGET_RE.match(raw_line):
-            has_pr_target = True
+        if PERMISSIONS_WRITE_ALL_RE.match(raw_line):
+            findings.append(
+                Finding(
+                    rule_id="ci.broad-permissions",
+                    severity="high",
+                    path=rel_path,
+                    line=idx,
+                    message="Workflow grants 'permissions: write-all'; use least-privilege permissions.",
+                )
+            )
+
+        exec_match = EXEC_KEY_RE.match(raw_line)
+        if exec_match:
+            rest = exec_match.group(2).strip()
+            if BLOCK_SCALAR_RE.match(rest):
+                in_exec_block = True
+                exec_block_indent = exec_match.start(1)
+            else:
+                if UNTRUSTED_EXPR_RE.search(rest):
+                    findings.append(
+                        Finding(
+                            rule_id="ci.expression-injection",
+                            severity="high",
+                            path=rel_path,
+                            line=idx,
+                            message="Untrusted GitHub event expression interpolated directly; pass via env variable.",
+                        )
+                    )
+                if REMOTE_PIPE_RE.search(rest):
+                    findings.append(
+                        Finding(
+                            rule_id="ci.remote-pipe-exec",
+                            severity="high",
+                            path=rel_path,
+                            line=idx,
+                            message="Piping remote downloads directly into a shell is disallowed.",
+                        )
+                    )
+            continue
 
         uses_match = USES_RE.match(raw_line)
         if uses_match:
@@ -134,19 +294,7 @@ def _scan_workflow_text(rel_path: str, text: str) -> list[Finding]:
                         )
 
                 if target.startswith("actions/checkout@"):
-                    step_indent = _indent_of(raw_line)
-                    block_lines: list[tuple[int, str]] = []
-                    for j in range(idx, len(lines)):
-                        nxt = lines[j]
-                        stripped = nxt.strip()
-                        if not stripped or stripped.startswith("#"):
-                            continue
-                        nxt_indent = _indent_of(nxt)
-                        if nxt_indent < step_indent or (
-                            nxt_indent == step_indent and stripped.startswith("-")
-                        ):
-                            break
-                        block_lines.append((j + 1, nxt))
+                    block_lines = _collect_step_block(lines, idx - 1)
                     block_text = "\n".join(item[1] for item in block_lines)
                     if not re.search(r"^\s*persist-credentials:\s*false\b", block_text, re.M):
                         findings.append(
@@ -170,17 +318,6 @@ def _scan_workflow_text(rel_path: str, text: str) -> list[Finding]:
                                         message="pull_request_target workflow must not check out untrusted PR head ref.",
                                     )
                                 )
-
-        if UNTRUSTED_EXPR_RE.search(raw_line):
-            findings.append(
-                Finding(
-                    rule_id="ci.expression-injection",
-                    severity="high",
-                    path=rel_path,
-                    line=idx,
-                    message="Untrusted GitHub event expression interpolated directly; pass via env variable.",
-                )
-            )
 
         if REMOTE_PIPE_RE.search(raw_line):
             findings.append(
@@ -225,6 +362,11 @@ def _scan_shell_text(rel_path: str, text: str) -> list[Finding]:
     return findings
 
 
+def _raise_walk_error(exc: OSError) -> None:
+    target = exc.filename if exc.filename else "<unknown>"
+    raise RuntimeError(f"Unable to traverse directory {target}: {exc}") from exc
+
+
 def scan_repository(repo_path: Path) -> tuple[list[Finding], int]:
     """Scan a repository statically and return (findings, files_scanned)."""
     if not repo_path.exists():
@@ -236,12 +378,60 @@ def scan_repository(repo_path: Path) -> tuple[list[Finding], int]:
     findings: list[Finding] = []
     files_scanned = 0
 
-    for dirpath, dirnames, filenames in os.walk(repo_root, followlinks=False):
-        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+    for dirpath, dirnames, filenames in os.walk(
+        repo_root, followlinks=False, onerror=_raise_walk_error
+    ):
         current_dir = Path(dirpath)
+        next_dirnames: list[str] = []
+        for d in sorted(dirnames):
+            dir_path = current_dir / d
+            if dir_path.is_symlink():
+                rel_dir = dir_path.relative_to(repo_root).as_posix()
+                try:
+                    resolved_dir = dir_path.resolve(strict=True)
+                except OSError:
+                    findings.append(
+                        Finding(
+                            rule_id="supply-chain.symlink-escape",
+                            severity="high",
+                            path=rel_dir,
+                            line=1,
+                            message="Broken or unreadable symlink in repository.",
+                        )
+                    )
+                    continue
+                if not resolved_dir.is_relative_to(repo_root):
+                    findings.append(
+                        Finding(
+                            rule_id="supply-chain.symlink-escape",
+                            severity="high",
+                            path=rel_dir,
+                            line=1,
+                            message="Symlink resolves outside repository root.",
+                        )
+                    )
+                    continue
+                if rel_dir in (".github", ".github/workflows") or rel_dir.startswith(
+                    ".github/workflows/"
+                ):
+                    findings.append(
+                        Finding(
+                            rule_id="supply-chain.symlink-escape",
+                            severity="high",
+                            path=rel_dir,
+                            line=1,
+                            message="Workflow directory must not be a symlink.",
+                        )
+                    )
+                continue
+            if d not in SKIP_DIRS:
+                next_dirnames.append(d)
+        dirnames[:] = next_dirnames
+
         for name in sorted(filenames):
             file_path = current_dir / name
             rel_path = file_path.relative_to(repo_root).as_posix()
+            target_path = file_path
 
             if file_path.is_symlink():
                 try:
@@ -267,9 +457,24 @@ def scan_repository(repo_path: Path) -> tuple[list[Finding], int]:
                             message="Symlink resolves outside repository root.",
                         )
                     )
-                continue
+                    continue
+                if resolved.is_dir():
+                    if rel_path in (".github", ".github/workflows") or rel_path.startswith(
+                        ".github/workflows/"
+                    ):
+                        findings.append(
+                            Finding(
+                                rule_id="supply-chain.symlink-escape",
+                                severity="high",
+                                path=rel_path,
+                                line=1,
+                                message="Workflow directory must not be a symlink.",
+                            )
+                        )
+                    continue
+                target_path = resolved
 
-            if not file_path.is_file():
+            if not target_path.is_file():
                 continue
 
             lower_name = name.lower()
@@ -289,7 +494,7 @@ def scan_repository(repo_path: Path) -> tuple[list[Finding], int]:
             is_test_file = rel_path.startswith("tests/")
 
             try:
-                size = file_path.stat().st_size
+                size = target_path.stat().st_size
             except OSError as exc:
                 raise RuntimeError(f"Unable to stat {rel_path}: {exc}") from exc
 
@@ -299,7 +504,7 @@ def scan_repository(repo_path: Path) -> tuple[list[Finding], int]:
                 continue
 
             try:
-                raw_bytes = file_path.read_bytes()
+                raw_bytes = target_path.read_bytes()
             except OSError as exc:
                 raise RuntimeError(f"Unable to read {rel_path}: {exc}") from exc
 

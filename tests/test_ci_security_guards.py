@@ -217,6 +217,203 @@ class PrescanGuardNegativePathTests(unittest.TestCase):
             (wf_dir / "broken.yml").write_bytes(b"name: bad\x00\n")
             self.assertEqual(_run_prescan(repo).returncode, 2)
 
+    def test_fails_closed_exit_2_on_unreadable_directory(self):
+        if os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0):
+            self.skipTest("POSIX non-root chmod permission test only")
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp)
+            _write_clean_workflow(repo)
+            wf_dir = repo / ".github" / "workflows"
+            os.chmod(wf_dir, 0o000)
+            try:
+                res = _run_prescan(repo, "--json")
+                self.assertEqual(res.returncode, 2, res.stdout + res.stderr)
+                payload = json.loads(res.stdout)
+                self.assertEqual(payload["status"], "error")
+            finally:
+                os.chmod(wf_dir, 0o700)
+
+    def test_flags_dir_symlinks_and_scans_in_repo_workflow_and_env_symlinks(self):
+        with tempfile.TemporaryDirectory() as outer, tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp)
+            _write_clean_workflow(repo)
+            outside_dir = pathlib.Path(outer) / "outside_dir"
+            outside_dir.mkdir()
+            hidden_wf = repo / "hidden_workflow.txt"
+            hidden_wf.write_text(
+                "\n".join(
+                    [
+                        "name: Linked Bad",
+                        "on: [push]",
+                        "permissions:",
+                        "  contents: read",
+                        "jobs:",
+                        "  j:",
+                        "    runs-on: ubuntu-latest",
+                        "    steps:",
+                        "      - uses: actions/checkout@v4",
+                        "        with:",
+                        "          persist-credentials: false",
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            secret_src = repo / "config_source.txt"
+            secret_src.write_text("TOKEN=synthetic\n", encoding="utf-8")
+
+            try:
+                os.symlink(outside_dir, repo / "escaped_dir")
+                os.symlink(repo / "missing_dir_target", repo / "broken_dir_link")
+                os.symlink(hidden_wf, repo / ".github" / "workflows" / "linked.yml")
+                os.symlink(secret_src, repo / ".env")
+            except OSError:
+                self.skipTest("Symlinks not supported in this environment")
+
+            res = _run_prescan(repo, "--json")
+            self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+            findings = json.loads(res.stdout)["findings"]
+            by_path = {(f["path"], f["rule_id"]) for f in findings}
+            self.assertIn(("escaped_dir", "supply-chain.symlink-escape"), by_path)
+            self.assertIn(("broken_dir_link", "supply-chain.symlink-escape"), by_path)
+            self.assertIn((".github/workflows/linked.yml", "ci.unpinned-action"), by_path)
+            self.assertIn((".env", "supply-chain.tracked-env-file"), by_path)
+
+    def test_flags_inline_or_reordered_pr_target_job_write_all_and_with_before_uses(self):
+        trigger_variants = [
+            "on: pull_request_target",
+            "on: [push, pull_request_target]",
+        ]
+        for trigger_line in trigger_variants:
+            with tempfile.TemporaryDirectory() as tmp:
+                repo = pathlib.Path(tmp)
+                wf_dir = repo / ".github" / "workflows"
+                wf_dir.mkdir(parents=True)
+                (wf_dir / "inline.yml").write_text(
+                    "\n".join(
+                        [
+                            "name: Inline PR Target",
+                            trigger_line,
+                            "permissions:",
+                            "  contents: read",
+                            "jobs:",
+                            "  j:",
+                            "    runs-on: ubuntu-latest",
+                            "    permissions: write-all",
+                            "    steps:",
+                            "      - with:",
+                            "          persist-credentials: false",
+                            "          ref: ${{ github.event.pull_request.head.sha }}",
+                            f"        uses: actions/checkout@{EXPECTED_CHECKOUT_SHA}",
+                            "",
+                        ]
+                    ),
+                    encoding="utf-8",
+                )
+                res = _run_prescan(repo, "--json")
+                self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+                rule_ids = {f["rule_id"] for f in json.loads(res.stdout)["findings"]}
+                self.assertIn("ci.broad-permissions", rule_ids, trigger_line)
+                self.assertIn("ci.pull-request-target-head-checkout", rule_ids, trigger_line)
+                self.assertNotIn("ci.checkout-persist-credentials", rule_ids, trigger_line)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp)
+            wf_dir = repo / ".github" / "workflows"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "reordered.yml").write_text(
+                "\n".join(
+                    [
+                        "name: On After Jobs",
+                        "permissions:",
+                        "  contents: read",
+                        "jobs:",
+                        "  j:",
+                        "    runs-on: ubuntu-latest",
+                        "    steps:",
+                        "      - name: Checkout",
+                        "        with:",
+                        "          persist-credentials: false",
+                        "          ref: ${{ github.head_ref }}",
+                        f"        uses: actions/checkout@{EXPECTED_CHECKOUT_SHA}",
+                        "on:",
+                        "  pull_request_target:",
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            res = _run_prescan(repo, "--json")
+            self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+            rule_ids = {f["rule_id"] for f in json.loads(res.stdout)["findings"]}
+            self.assertIn("ci.pull-request-target-head-checkout", rule_ids)
+            self.assertNotIn("ci.checkout-persist-credentials", rule_ids)
+
+    def test_allows_safe_env_indirection_and_with_before_uses_while_flagging_script_blocks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp)
+            wf_dir = repo / ".github" / "workflows"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "safe_env.yml").write_text(
+                "\n".join(
+                    [
+                        "name: Safe Env Indirection",
+                        "on: [pull_request]",
+                        "permissions:",
+                        "  contents: read",
+                        "jobs:",
+                        "  j:",
+                        "    runs-on: ubuntu-latest",
+                        "    steps:",
+                        "      - with:",
+                        "          persist-credentials: false",
+                        f"        uses: actions/checkout@{EXPECTED_CHECKOUT_SHA}",
+                        "      - name: Print title safely",
+                        "        env:",
+                        "          PR_TITLE: ${{ github.event.pull_request.title }}",
+                        "        run: |",
+                        '          printf "%s\\n" "$PR_TITLE"',
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            res = _run_prescan(repo, "--json")
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertEqual(json.loads(res.stdout)["findingsCount"], 0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = pathlib.Path(tmp)
+            wf_dir = repo / ".github" / "workflows"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "unsafe_script.yml").write_text(
+                "\n".join(
+                    [
+                        "name: Unsafe Script Block",
+                        "on: [issues]",
+                        "permissions:",
+                        "  contents: read",
+                        "jobs:",
+                        "  j:",
+                        "    runs-on: ubuntu-latest",
+                        "    steps:",
+                        f"      - uses: actions/checkout@{EXPECTED_CHECKOUT_SHA}",
+                        "        with:",
+                        "          persist-credentials: false",
+                        f"      - uses: actions/github-script@{EXPECTED_CHECKOUT_SHA}",
+                        "        with:",
+                        "          script: |",
+                        '            console.log("${{ github.event.issue.title }}")',
+                        "",
+                    ]
+                ),
+                encoding="utf-8",
+            )
+            res = _run_prescan(repo, "--json")
+            self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
+            rule_ids = {f["rule_id"] for f in json.loads(res.stdout)["findings"]}
+            self.assertIn("ci.expression-injection", rule_ids)
+
 
 class WormGuardCiRunnerNegativePathTests(unittest.TestCase):
     def test_missing_root_scanner_fails_closed_with_exit_2(self):
