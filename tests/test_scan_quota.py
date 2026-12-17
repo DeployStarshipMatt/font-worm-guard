@@ -5,6 +5,8 @@ import tempfile
 import unittest
 from unittest import mock
 
+import audit_trail
+import scorecard_monitor
 import worm_guard as guard
 try:
     from tests._git_repo_fixtures import commit_files, init_repo, run_git
@@ -41,15 +43,15 @@ class ScanQuotaTests(unittest.TestCase):
         self.assertGreater(defaults.max_commits, 0)
         self.assertGreater(defaults.max_blob_bytes, 0)
         for field in ('max_commits', 'max_blobs', 'max_blob_bytes', 'max_total_bytes', 'max_ref_lines'):
-            for bad in (0, -5, True):
+            for bad in (0, -5, True, False, 1.5, '10'):
                 with self.subTest(field=field, bad=bad):
                     with self.assertRaises(ValueError):
                         guard.ScanQuota(**{field: bad})
         self.assertEqual(guard.parse_positive_int('12'), 12)
-        with self.assertRaises(argparse.ArgumentTypeError):
-            guard.parse_positive_int('0')
-        with self.assertRaises(argparse.ArgumentTypeError):
-            guard.parse_positive_int('abc')
+        for bad_raw in ('0', '-1', 'abc', ' 5 ', '٢', 5):
+            with self.subTest(bad_raw=bad_raw):
+                with self.assertRaises(argparse.ArgumentTypeError):
+                    guard.parse_positive_int(bad_raw)
 
     def test_outgoing_enforces_ref_and_commit_quotas(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -136,6 +138,20 @@ class ScanQuotaCliModeTests(unittest.TestCase):
         rc, err = _run_main([*base, '--max-ref-lines', '2'])
         self.assertEqual(rc, 0, err)
 
+    def test_all_refs_mode_enforces_commit_quota_incrementally(self):
+        run_git(self.repo, 'branch', 'side', self.c2)
+        run_git(self.repo, 'branch', 'older', self.c1)
+        base = ['--repo', str(self.repo), '--all-refs', '--max-ref-lines', '5']
+
+        with mock.patch.object(guard, 'commit', wraps=guard.commit) as commit_spy:
+            rc, err = _run_main([*base, '--max-commits', '1'])
+        self.assertEqual(rc, 2)
+        self.assertIn('QuotaExceededError', err)
+        self.assertEqual(commit_spy.call_count, 2)
+
+        rc, err = _run_main([*base, '--max-commits', '3'])
+        self.assertEqual(rc, 0, err)
+
     def test_range_mode_enforces_commit_quota(self):
         base = ['--repo', str(self.repo), '--ref', self.c3, '--base', self.c1]
 
@@ -172,10 +188,39 @@ class ScanQuotaCliModeTests(unittest.TestCase):
             stdin_text=new_branch,
         )
         self.assertEqual(rc, 2)
-        records = [line for line in audit_log.read_text(encoding='utf-8').splitlines() if line.strip()]
-        self.assertEqual(len(records), 1)
-        self.assertIn('"scan.quota_exceeded"', records[0])
-        self.assertIn('"DENIED"', records[0])
+        summary = audit_trail.verify_audit_trail(audit_log, min_entries=1)
+        self.assertEqual(summary['status'], 'VALID')
+        self.assertEqual(summary['entryCount'], 1)
+        events = audit_trail.load_audit_events(audit_log)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0].action, 'scan.quota_exceeded')
+        self.assertEqual(events[0].outcome, 'DENIED')
+        self.assertEqual(events[0].details.get('mode'), 'pre-push')
+        self.assertEqual(events[0].details.get('exitCode'), 2)
+
+    def test_quota_breach_is_recorded_in_scorecard_ledger(self):
+        ledger = pathlib.Path(self.tmp.name) / 'scorecard.json'
+        run_git(self.repo, 'branch', 'side', self.c2)
+        rc, err = _run_main(
+            [
+                '--repo', str(self.repo),
+                '--all-refs',
+                '--max-commits', '1',
+                '--scorecard-ledger', str(ledger),
+                '--department', 'quota-team',
+            ]
+        )
+        self.assertEqual(rc, 2)
+        self.assertIn('QuotaExceededError', err)
+        events = scorecard_monitor.load_scorecard_ledger(ledger)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0].department, 'quota-team')
+        self.assertEqual(events[0].exit_code, 2)
+        self.assertEqual(events[0].status, 'ERROR')
+        report = scorecard_monitor.build_department_scorecard(events, max_consecutive_failures=1)
+        self.assertEqual(report['status'], 'CRITICAL')
+        self.assertEqual(report['departments'][0]['department'], 'quota-team')
+        self.assertEqual(report['departments'][0]['consecutiveFailures'], 1)
 
     def test_all_refs_cannot_be_combined_with_pre_push_or_base(self):
         for extra in (['--pre-push'], ['--base', self.c1]):

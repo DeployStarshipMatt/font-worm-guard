@@ -519,7 +519,11 @@ def main(argv=None):
             refs = git(args.repo, 'for-each-ref', '--format=%(refname)', 'refs/heads', 'refs/remotes').decode().splitlines()
             if len(refs) > quota.max_ref_lines:
                 raise QuotaExceededError(f'Ref scan quota exceeded ({len(refs)} > {quota.max_ref_lines})')
-            commits = {commit(args.repo, ref) for ref in refs}
+            commits = set()
+            for ref in refs:
+                commits.add(commit(args.repo, ref))
+                if len(commits) > quota.max_commits:
+                    raise QuotaExceededError(f'Commit scan quota exceeded ({len(commits)} > {quota.max_commits})')
             if not commits: raise ValueError('No branch tips to inspect')
         else:
             if (access_policy.allowed_ref_prefixes or access_policy.denied_ref_prefixes) and args.ref.startswith('refs/'):
